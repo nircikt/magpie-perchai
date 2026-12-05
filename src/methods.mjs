@@ -82,17 +82,14 @@ export function methods(input, options) {
               "没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）。请装一个，或改用「从本机浏览器导入」。",
             )
           }
-          const { cookie, browser: name, cookies } = await openPerchBrowserLogin({
+          // ⚠ 校验在窗口内部完成（openPerchBrowserLogin 只在 API 实测通过后才返回），
+          //   避免抓到登录前的 CSRF cookie 就提前收工。
+          const { cookie, browser: name, cookies, email, plan } = await openPerchBrowserLogin({
             browser,
-            timeoutMs: 10 * 60_000,
+            verify: (c) => verifyAgainstPerch(c, "cookie", options),
             signal,
-            onProgress: undefined,
           })
-          const v = await verifyAgainstPerch(cookie, "cookie", options)
-          if (!v.ok) {
-            throw new Error(`读到了 ${cookies} 条 cookie，但 Perch 校验未通过：${v.error ?? `HTTP ${v.status}`}。请重新登录一次。`)
-          }
-          return authOf(cookie, { email: v.email, plan: v.plan, source: `${name} 隔离窗口` })
+          return authOf(cookie, { email, plan, source: `${name} 隔离窗口（${cookies} 条 cookie）` })
         },
       }
     },

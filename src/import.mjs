@@ -184,6 +184,8 @@ export async function readPerchCookiesFromProfile(profileDir, { exists = existsS
     const key = _resolveKey ? _resolveKey(userDir) : browserCryptKey(userDir)
 
     const out = []
+    let encryptedRows = 0
+    let v20Rows = 0
     for (const row of rows) {
       const name = String(row.name ?? "")
       if (!name) continue
@@ -191,12 +193,23 @@ export async function readPerchCookiesFromProfile(profileDir, { exists = existsS
       if (!value) {
         const enc = row.encrypted_value
         if (enc) {
+          encryptedRows += 1
           const buf = Buffer.isBuffer(enc) ? enc : Buffer.from(enc)
+          if (buf.length >= 3 && buf.toString("ascii", 0, 3) === "v20") v20Rows += 1
           const plain = decryptCookieV10(buf, key)
           if (plain) value = plain
         }
       }
       if (value) out.push({ name, value, path: String(row.path ?? "/") })
+    }
+    if (!out.length && encryptedRows > 0) {
+      const err = new Error(
+        v20Rows > 0
+          ? `${v20Rows} 条 cookie 使用 App-Bound Encryption (v20)，Chrome 127+ 默认保护，无法离线解密`
+          : "cookie 存在但无法解密（可能是密钥不匹配）",
+      )
+      err.code = "EBUSY_COOKIES"
+      throw err
     }
     return out
   } finally {
@@ -226,7 +239,12 @@ export async function importFromBrowser(verify) {
     try {
       cookies = await readPerchCookiesFromProfile(p.profileDir)
     } catch (err) {
-      failures.push(`${p.label}: ${String(err?.message ?? err).slice(0, 120)}`)
+      if (err?.code === "EBUSY" || err?.code === "EBUSY_COOKIES") {
+        // cookie 库被运行中的浏览器锁定，或全部 v20 加密 —— 给出可操作提示
+        failures.push(`${p.label}: ${err.code === "EBUSY" ? "cookie 库被锁定，请先完全退出该浏览器" : String(err.message).slice(0, 120)}`)
+      } else {
+        failures.push(`${p.label}: ${String(err?.message ?? err).slice(0, 120)}`)
+      }
       continue
     }
     if (!cookies.length) continue

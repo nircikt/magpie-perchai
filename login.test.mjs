@@ -8,10 +8,9 @@ import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { webcrypto as crypto } from "node:crypto"
-import { _internal as browser } from "./src/browser.mjs"
+import { cookieHeaderFrom, hasStrongSessionCookie, isPerchCookie } from "./src/browser.mjs"
 import { _internal as imp, _setCryptKeyResolverForTest, _readForTest } from "./src/import.mjs"
 
-const { cookieHeaderFrom, hasSessionCookie } = browser
 const { parsePerchAuthText, cookieHeaderFromCookies, decryptCookieV10, dpapiUnprotectBase64 } = imp
 
 test("cookie header assembly orders by path length", () => {
@@ -23,11 +22,26 @@ test("cookie header assembly orders by path length", () => {
   assert.equal(header, "b=2; c=3; a=1")
 })
 
-test("session cookie detection", () => {
-  assert.equal(hasSessionCookie([{ name: "__Host-next-auth.csrf-token", value: "x" }]), true)
-  assert.equal(hasSessionCookie([{ name: "sb-abc-auth-token", value: "x" }]), true)
-  assert.equal(hasSessionCookie([{ name: "perch_lang", value: "zh-cn" }]), true)
-  assert.equal(hasSessionCookie([{ name: "random_ad", value: "x" }]), false)
+test("strong session cookie detection excludes pre-login cookies", () => {
+  // 登录前就存在的 CSRF / 语言偏好 —— 绝不能当会话
+  assert.equal(hasStrongSessionCookie([{ name: "__Host-next-auth.csrf-token", value: "x", domain: "chat.perchai.app" }]), false)
+  assert.equal(hasStrongSessionCookie([{ name: "perch_lang", value: "zh-cn", domain: ".perchai.app" }]), false)
+  // 登录后 Supabase 会话 cookie
+  assert.equal(hasStrongSessionCookie([{ name: "sb-ws-auth-token", value: "tok", domain: "chat.perchai.app" }]), true)
+  assert.equal(hasStrongSessionCookie([{ name: "sb-ws-auth-token", value: "tok", domain: ".perchai.app" }]), true)
+  assert.equal(hasStrongSessionCookie([{ name: "example-auth-token", value: "x", domain: "chat.perchai.app" }]), true)
+  // 别的站的 cookie 不算
+  assert.equal(hasStrongSessionCookie([{ name: "sb-other-auth-token", value: "tok", domain: "example.com" }]), false)
+  // 空列表
+  assert.equal(hasStrongSessionCookie([]), false)
+})
+
+test("perch cookie domain matching covers host and parent domain", () => {
+  assert.equal(isPerchCookie({ domain: "chat.perchai.app" }), true)
+  assert.equal(isPerchCookie({ domain: ".perchai.app" }), true)
+  assert.equal(isPerchCookie({ domain: "perchai.app" }), true)
+  assert.equal(isPerchCookie({ domain: "evilperchai.app" }), false)
+  assert.equal(isPerchCookie({ domain: "example.com" }), false)
 })
 
 test("v10 cookie decryption roundtrip", () => {

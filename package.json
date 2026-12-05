@@ -23,7 +23,7 @@
     "url": "git+https://github.com/nircikt/magpie-perchai.git"
   },
   "scripts": {
-    "test": "node --test unit.test.mjs integration.test.mjs login.test.mjs"
+    "test": "node --test unit.test.mjs integration.test.mjs login.test.mjs browser-login.e2e.test.mjs"
   },
   "magpie": {
     "name": "Perch AI",

@@ -104,7 +104,19 @@ magpie quota
 本机 Node 24：
 
 ```powershell
-& "D:\DSH NEXT\resources\runtime\x64\primary-runtime\dependencies\node\bin\node.exe" --test "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\unit.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\integration.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\login.test.mjs"
+& "D:\DSH NEXT\resources\runtime\x64\primary-runtime\dependencies\node\bin\node.exe" --test "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\unit.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\integration.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\login.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\browser-login.e2e.test.mjs"
 ```
 
-实测输出：**15/15 通过**（原单元测试 7 + 端到端 mock 网关 1 + 登录链路 7）。`node --check` 对 `index.mjs` 与 `src/*.mjs` 全部通过。端到端测试覆盖了 `config`、`auth.methods[].authorize`、`auth.loader().fetch`（SSE 转 Chat Completions）和 `auth.usage`；登录链路测试覆盖了 Cookie 头组装、会话 cookie 判定、v10 cookie 加解密往返、DPAPI 往返、凭据文本解析、以及真实 SQLite cookie 库的明文/加密读取。
+实测输出：**18/18 通过**。`node --check` 对 `index.mjs` 与 `src/*.mjs` 全部通过。
+
+- 端到端 mock 网关：`config`、`auth.methods[].authorize`、`auth.loader().fetch`（SSE 转 Chat Completions）、`auth.usage`
+- 登录链路：Cookie 头组装、强会话判定（排除登录前的 CSRF/语言 cookie）、v10 加解密、DPAPI 往返、凭据解析、SQLite cookie 库读取
+- **真实浏览器 e2e**（自动起隔离 Chrome + 本地 mock Perch）：正向 4.7s 等到自动登录并校验通过；负向（回归）用户不登录时等满超时才报错（修复前 0.46s 就提前“成功”抓到 CSRF）
+
+### 登录修复记录（2026-12-05）
+
+「登录了还是读取不到登录状态」的根因与修复：
+
+1. **提前成功**：登录前页面就会请求 `/api/perchai/account`（401）并种下 `__Host-` CSRF cookie，旧逻辑把这当成功信号，窗口秒退、只抓到 CSRF、校验 401。现改为三重条件：强会话 cookie（`sb-*`/auth-token 类，排除 CSRF 与 `perch_lang`）+ `/api/perchai/*` 出现 HTTP 200 + 插件侧 `verify()` 实测通过；校验不过继续等，15 秒没等到 200 自动 reload 一次。
+2. **Chrome 启动器误判**：Chrome 的启动器进程会立刻退出（exitCode=0），真正的浏览器进程带调试端口继续活着——旧逻辑把「直接子进程退出」当「用户关窗」。现只认 CDP 连接关闭，清理时用 `Browser.close` 真正关窗。
+3. **本机浏览器导入**：Chrome 127+ 的 v20 App-Bound cookie 无法离线解密、运行中的浏览器 cookie 库被锁（EBUSY）都会给出明确提示，引导改走浏览器登录。
