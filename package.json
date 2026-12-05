@@ -1,0 +1,30 @@
+{
+  "name": "magpie-perchai",
+  "version": "0.1.0",
+  "description": "Perch AI reverse-proxy provider plugin for magpie / OpenCode",
+  "type": "module",
+  "main": "./index.mjs",
+  "files": [
+    "index.mjs",
+    "README.md"
+  ],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "perchai",
+    "reverse-proxy"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test unit.test.mjs integration.test.mjs"
+  },
+  "magpie": {
+    "name": "Perch AI",
+    "summary": {
+      "en": "Use your Perch AI web session or CLI token through magpie.",
+      "zh": "用 Perch AI 网页登录态或 CLI token 在 magpie 里调用模型。"
+    },
+    "maxConcurrency": 4
+  }
+}
