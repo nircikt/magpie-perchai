@@ -6,7 +6,9 @@
   "main": "./index.mjs",
   "files": [
     "index.mjs",
-    "README.md"
+    "src",
+    "README.md",
+    "LICENSE"
   ],
   "keywords": [
     "opencode",
@@ -21,7 +23,7 @@
     "url": "git+https://github.com/nircikt/magpie-perchai.git"
   },
   "scripts": {
-    "test": "node --test unit.test.mjs integration.test.mjs"
+    "test": "node --test unit.test.mjs integration.test.mjs login.test.mjs"
   },
   "magpie": {
     "name": "Perch AI",

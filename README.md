@@ -30,10 +30,14 @@ magpie plugin login perchai
 magpie plugin
 ```
 
-登录时选一种认证方式：
+登录时按提示选一种方式（前三种都不用手粘凭据）：
 
-1. **网页登录态 Cookie**：浏览器登录 `chat.perchai.app`，从任意发往该站 `/api/...` 的请求里复制完整 `Cookie` 请求头，粘贴进插件。
-2. **CLI Bearer Token**：Perch Terminal 的 `cliServerAccessToken`，直接粘贴 token（不要带 `Bearer ` 前缀，带了也能识别）。
+1. **浏览器登录（打开独立窗口）** —— 默认推荐。插件起一个隔离的 Chromium 窗口（一次性 profile，不碰你日常浏览器的登录态），你在窗口里登录 `chat.perchai.app`，插件通过 CDP 读取会话 Cookie 并自动校验。登录成功后窗口自动关闭。
+2. **从本机浏览器导入（Chrome / Edge 已登录过）** —— 日常浏览器已登录过 Perch 就直接读它的 Cookie 库，免再登。走 DPAPI + AES-256-GCM 解密 v10 cookie。**注意：Chrome 127+ 的 cookie 受 App-Bound Encryption 保护，解不出来时插件会给明确提示，改走第 1 种或第 4 种。**
+3. **从 Perch 软件导入（客户端 / CLI 已登录）** —— 扫本机 Perch 客户端 / CLI 的进程内存和配置文件，读出现成的凭据并校验。软件没开或没登录过会提示改走其它方式。
+4. **手动粘贴 Cookie / Token（兜底）** —— 远程 / 无浏览器环境用：粘贴完整 `Cookie` 请求头，或 Perch CLI 的 `cliServerAccessToken`（带不带 `Bearer ` 前缀都行）。
+
+> 实现遵循参考仓库 `nircikt/1111` 的关键约定：`authorize()` 立刻返回 `opened: true + method: "auto"`，真正等用户的动作放在 `callback()` 里，避免与 magpie 宿主双向死锁。
 
 登录成功后把 provider 打开：
 
@@ -100,7 +104,7 @@ magpie quota
 本机 Node 24：
 
 ```powershell
-& "D:\DSH NEXT\resources\runtime\x64\primary-runtime\dependencies\node\bin\node.exe" --test "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\unit.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\integration.test.mjs"
+& "D:\DSH NEXT\resources\runtime\x64\primary-runtime\dependencies\node\bin\node.exe" --test "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\unit.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\integration.test.mjs" "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai\login.test.mjs"
 ```
 
-实测输出：8/8 通过（单元测试 7 + 端到端 mock 网关 1）；`node --check index.mjs` 无语法错误。端到端测试覆盖了 `config`、`auth.methods[].authorize`、`auth.loader().fetch`（SSE 转 Chat Completions）和 `auth.usage`。
+实测输出：**15/15 通过**（原单元测试 7 + 端到端 mock 网关 1 + 登录链路 7）。`node --check` 对 `index.mjs` 与 `src/*.mjs` 全部通过。端到端测试覆盖了 `config`、`auth.methods[].authorize`、`auth.loader().fetch`（SSE 转 Chat Completions）和 `auth.usage`；登录链路测试覆盖了 Cookie 头组装、会话 cookie 判定、v10 cookie 加解密往返、DPAPI 往返、凭据文本解析、以及真实 SQLite cookie 库的明文/加密读取。

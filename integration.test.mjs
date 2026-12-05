@@ -48,7 +48,7 @@ test("end-to-end plugin hooks against a local Perch-like gateway", async () => {
     assert.equal(cfg.provider.perchai.api, `${baseUrl}/v1`)
     assert.ok(cfg.provider.perchai.models["auto"])
 
-    const login = await hooks.auth.methods[0].authorize({ mode: "bearer", secret: "Bearer tok" })
+    const login = await hooks.auth.methods.at(-1).authorize({ mode: "bearer", secret: "Bearer tok" })
     assert.equal(login.type, "success")
     assert.equal(login.key, "tok")
     assert.equal(login.metadata.authMode, "bearer")
