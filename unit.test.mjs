@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 import { _internal } from "./index.mjs"
 
-const { authHeaders, cleanSecret, upstreamBody, createTranslator, callModel, buildUsage } = _internal
+const { authHeaders, cleanSecret, upstreamBody, createTranslator, callModel, buildUsage, buildModels } = _internal
 
 function sseResponse(events) {
   const body = events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("")
@@ -139,4 +139,23 @@ test("usage builder maps rolling windows and credits", () => {
   assert.equal(usage.windows[0].limit, 1000)
   assert.equal(usage.windows[0].span, 18000)
   assert.equal(usage.windows[2].name, "Manual · month")
+})
+
+test("free-tier models are marked free with starter option ids", () => {
+  const models = buildModels()
+  const freeKeys = Object.keys(models).filter((k) => models[k].free === true)
+  // starter 白名单(bundle 515949 + 895505 实测证据)
+  assert.deepEqual(freeKeys.sort(), [
+    "auto", "deepseek-v4.1-flash", "ernie-5.5-flash", "glm-5.3-flash",
+    "kimi-k2.5", "minimax-m2", "qwen3.8-flash",
+  ])
+  // free 模型必须用 starter 白名单里的 option id(crusoe 变体等)
+  assert.equal(models["deepseek-v4.1-flash"].id, "openrouter-deepseek-deepseek-v4-1-flash-crusoe")
+  assert.equal(models["glm-5.3-flash"].id, "openrouter-z-ai-glm-5-3-flash-crusoe")
+  assert.equal(models["ernie-5.5-flash"].id, "qianfan-ernie-5-5-flash-preview")
+  assert.equal(models["qwen3.8-flash"].id, "wandb-qwen3-6-35b-a3b")
+  // 付费模型不得标 free
+  assert.equal(models["gpt-5.5"].free, false)
+  assert.equal(models["claude-opus-5.5"].free, false)
+  assert.equal(models["promo-deepseek"].free, false)
 })

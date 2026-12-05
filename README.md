@@ -49,20 +49,25 @@ magpie quota
 
 ## 模型
 
-插件固定暴露这些模型 id（`<key>` 即 `perchai/<key>`）：
+插件暴露的模型 id（`<key>` 即 `perchai/<key>`）。`free: true` 的条目在 magpie 里带 `[free]` 标记、不占付费额度：
+
+**免费档（Starter/Roost，7 个）** —— 证据：前端 bundle 模块 515949 `FREE_MANUAL_MODEL_NAME_TO_OPTION_ID` + 模块 895505 `starter_model_blocked` 白名单：
 
 | key | 上游 `manualModelOptionId` |
 | --- | --- |
-| `auto` | 不指定，交给 Perch Roost 自动路由 |
-| `gpt-5.5` / `gpt-5.4` / `gpt-5.4-mini` | `codex-oauth-gpt-5-5` 等 |
-| `claude-sonnet-5.5` / `claude-opus-5.5` / `claude-haiku-5.5` | `anthropic-claude-...` |
-| `gemini-4-argon` / `gemini-4-carbon` / `gemini-4-hydrogen` / `gemini-4-neon` / `gemini-3.8-flash` | `gemini-gemini-...` |
-| `deepseek-v4.1-flash` / `deepseek-v4.1-flash-1017` | `openrouter-deepseek-deepseek-v4-1-flash...` |
-| `glm-5.3` / `glm-5.3-flash` / `kimi-k3` / `qwen3.8-flash` | `openrouter-...` |
-| `grok-4.6` | `grok-oauth-grok-4-6` |
-| `promo-deepseek` | `promo-deepseek-v4-1-flash-1017`（仅当账号有 promo 权益时可用） |
+| `auto` | 不指定，Roost 自动路由（Roost Standard 额度：5h $5 / 7d $20） |
+| `deepseek-v4.1-flash` | `openrouter-deepseek-deepseek-v4-1-flash-crusoe`（starter 专属 crusoe 变体） |
+| `glm-5.3-flash` | `openrouter-z-ai-glm-5-3-flash-crusoe`（starter 专属） |
+| `ernie-5.5-flash` | `qianfan-ernie-5-5-flash-preview` |
+| `qwen3.8-flash` | `wandb-qwen3-6-35b-a3b` |
+| `kimi-k2.5` | `bedrock-mantle-moonshotai-kimi-k2-5` |
+| `minimax-m2` | `bedrock-mantle-minimax-minimax-m2` |
+
+**付费档（Pro/Ultra，`free: false`）**：`gpt-5.5` / `gpt-5.4` / `gpt-5.4-mini`（codex-oauth）、`claude-sonnet-5.5` / `claude-opus-5.5` / `claude-haiku-5.5`（anthropic）、`gemini-4-argon/carbon/hydrogen/neon` / `gemini-3.8-flash`、`deepseek-v4.1-flash-1017`、`glm-5.3`、`kimi-k3`、`grok-4.6`、`promo-deepseek`（需 promo 权益）。
 
 具体上游 option id 来自站点前端的模型注册表（`14zmpkjvjxa5d.js` 里的 module 805526）。低档套餐调用高档模型会得到 Perch 自己的 `403 plan_model_blocked / starter_model_blocked`，插件原样透传，不做 401 误判。
+
+> ⚠ **新免费账户 first-run**：`/api/perchai/account` 返回 `tierSelectionRequired: true` 且 `planCode: null` 时，所有 chat 调用都会被 `starter_model_blocked` 拦。需要先在 `chat.perchai.app` 网页上点一次「选择 Starter 套餐」（免费），选完 `planCode` 变为 `pilot`，免费档模型才可用。
 
 ## 可选配置
 

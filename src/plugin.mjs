@@ -7,27 +7,38 @@ const DEFAULT_BASE = "https://chat.perchai.app"
 const MODEL_CALL_PATH = "/api/perch-terminal/model-call"
 const ACCOUNT_PATH = "/api/perchai/account"
 
+// 模型表: [key, 上游 manualModelOptionId, 显示名, context, output, tool_call, free]
+// free=true 的条目 = 免费 Starter 账户可用(证据:前端 bundle 模块 515949 的
+// FREE_MANUAL_MODEL_NAME_TO_OPTION_ID + 模块 895505 的 starter_model_blocked 白名单:
+//   deepseek-flash-starter→openrouter-deepseek-deepseek-v4-1-flash-crusoe
+//   glm-5.3-flash-starter  →openrouter-z-ai-glm-5-3-flash-crusoe
+//   ernie-5.5-flash-starter→qianfan-ernie-5-5-flash-preview
+//   白名单另含 wandb-qwen3-6-35b-a3b / bedrock-mantle-moonshotai-kimi-k2-5 /
+//   bedrock-mantle-minimax-minimax-m2;auto 走 Roost Standard 额度)
 const MODEL_SPECS = [
-  ["auto", "auto", "Perch Auto (Roost)", 200000, 32000, false],
-  ["gpt-5.5", "codex-oauth-gpt-5-5", "GPT-5.5 (Perch)", 200000, 32000, true],
-  ["gpt-5.4", "codex-oauth-gpt-5-4", "GPT-5.4 (Perch)", 200000, 32000, true],
-  ["gpt-5.4-mini", "codex-oauth-gpt-5-4-mini", "GPT-5.4 mini (Perch)", 200000, 32000, true],
-  ["claude-sonnet-5.5", "anthropic-claude-sonnet-5-5", "Claude Sonnet 5.5 (Perch)", 200000, 32000, true],
-  ["claude-opus-5.5", "anthropic-claude-opus-5-5", "Claude Opus 5.5 (Perch)", 200000, 32000, true],
-  ["claude-haiku-5.5", "anthropic-claude-haiku-5-5", "Claude Haiku 5.5 (Perch)", 200000, 32000, true],
-  ["gemini-4-argon", "gemini-gemini-4-argon", "Gemini 4 Argon (Perch)", 1000000, 32000, true],
-  ["gemini-4-carbon", "gemini-gemini-4-carbon", "Gemini 4 Carbon (Perch)", 1000000, 32000, true],
-  ["gemini-4-hydrogen", "gemini-gemini-4-hydrogen", "Gemini 4 Hydrogen (Perch)", 1000000, 32000, true],
-  ["gemini-4-neon", "gemini-gemini-4-neon", "Gemini 4 Neon (Perch)", 1000000, 32000, true],
-  ["gemini-3.8-flash", "gemini-gemini-3-8-flash", "Gemini 3.8 Flash (Perch)", 1000000, 32000, true],
-  ["deepseek-v4.1-flash", "openrouter-deepseek-deepseek-v4-1-flash", "DeepSeek V4.1 Flash (Perch)", 200000, 32000, true],
-  ["deepseek-v4.1-flash-1017", "openrouter-deepseek-deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017 (Perch)", 200000, 32000, true],
-  ["glm-5.3", "openrouter-z-ai-glm-5-3", "GLM-5.3 (Perch)", 200000, 32000, true],
-  ["glm-5.3-flash", "openrouter-z-ai-glm-5-3-flash", "GLM-5.3 Flash (Perch)", 200000, 32000, true],
-  ["kimi-k3", "openrouter-moonshotai-kimi-k3", "Kimi K3 (Perch)", 200000, 32000, true],
-  ["qwen3.8-flash", "openrouter-qwen-qwen3-8-flash", "Qwen 3.8 Flash (Perch)", 200000, 32000, true],
-  ["grok-4.6", "grok-oauth-grok-4-6", "Grok 4.6 (Perch)", 200000, 32000, true],
-  ["promo-deepseek", "promo-deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash (Perch promo)", 131072, 8192, true],
+  ["auto", "auto", "Perch Auto (Roost) [free]", 200000, 32000, false, true],
+  ["deepseek-v4.1-flash", "openrouter-deepseek-deepseek-v4-1-flash-crusoe", "DeepSeek V4.1 Flash [free]", 200000, 32000, true, true],
+  ["glm-5.3-flash", "openrouter-z-ai-glm-5-3-flash-crusoe", "GLM-5.3 Flash [free]", 200000, 32000, true, true],
+  ["ernie-5.5-flash", "qianfan-ernie-5-5-flash-preview", "ERNIE 5.5 Flash [free]", 128000, 8192, true, true],
+  ["qwen3.8-flash", "wandb-qwen3-6-35b-a3b", "Qwen 3.8 Flash [free]", 128000, 8192, true, true],
+  ["kimi-k2.5", "bedrock-mantle-moonshotai-kimi-k2-5", "Kimi K2.5 [free]", 200000, 32000, true, true],
+  ["minimax-m2", "bedrock-mantle-minimax-minimax-m2", "MiniMax M2 [free]", 200000, 32000, true, true],
+  ["gpt-5.5", "codex-oauth-gpt-5-5", "GPT-5.5 (Perch)", 200000, 32000, true, false],
+  ["gpt-5.4", "codex-oauth-gpt-5-4", "GPT-5.4 (Perch)", 200000, 32000, true, false],
+  ["gpt-5.4-mini", "codex-oauth-gpt-5-4-mini", "GPT-5.4 mini (Perch)", 200000, 32000, true, false],
+  ["claude-sonnet-5.5", "anthropic-claude-sonnet-5-5", "Claude Sonnet 5.5 (Perch)", 200000, 32000, true, false],
+  ["claude-opus-5.5", "anthropic-claude-opus-5-5", "Claude Opus 5.5 (Perch)", 200000, 32000, true, false],
+  ["claude-haiku-5.5", "anthropic-claude-haiku-5-5", "Claude Haiku 5.5 (Perch)", 200000, 32000, true, false],
+  ["gemini-4-argon", "gemini-gemini-4-argon", "Gemini 4 Argon (Perch)", 1000000, 32000, true, false],
+  ["gemini-4-carbon", "gemini-gemini-4-carbon", "Gemini 4 Carbon (Perch)", 1000000, 32000, true, false],
+  ["gemini-4-hydrogen", "gemini-gemini-4-hydrogen", "Gemini 4 Hydrogen (Perch)", 1000000, 32000, true, false],
+  ["gemini-4-neon", "gemini-gemini-4-neon", "Gemini 4 Neon (Perch)", 1000000, 32000, true, false],
+  ["gemini-3.8-flash", "gemini-gemini-3-8-flash", "Gemini 3.8 Flash (Perch)", 1000000, 32000, true, false],
+  ["deepseek-v4.1-flash-1017", "openrouter-deepseek-deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash 1017 (Perch)", 200000, 32000, true, false],
+  ["glm-5.3", "openrouter-z-ai-glm-5-3", "GLM-5.3 (Perch)", 200000, 32000, true, false],
+  ["kimi-k3", "openrouter-moonshotai-kimi-k3", "Kimi K3 (Perch)", 200000, 32000, true, false],
+  ["grok-4.6", "grok-oauth-grok-4-6", "Grok 4.6 (Perch)", 200000, 32000, true, false],
+  ["promo-deepseek", "promo-deepseek-v4-1-flash-1017", "DeepSeek V4.1 Flash (Perch promo)", 131072, 8192, true, false],
 ]
 
 function baseUrlOf(options) {
@@ -56,10 +67,11 @@ function authHeaders(auth, options) {
 
 function buildModels() {
   const models = {}
-  for (const [key, id, name, context, output, tools] of MODEL_SPECS) {
+  for (const [key, id, name, context, output, tools, free] of MODEL_SPECS) {
     models[key] = {
       id,
       name,
+      free: !!free, // magpie:套餐免费提供,不占额度
       limit: { context, output },
       tool_call: tools,
       capabilities: {
