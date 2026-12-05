@@ -16,6 +16,10 @@
     "reverse-proxy"
   ],
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nircikt/magpie-perchai.git"
+  },
   "scripts": {
     "test": "node --test unit.test.mjs integration.test.mjs"
   },

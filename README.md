@@ -14,7 +14,15 @@ Perch AI（`https://chat.perchai.app/`）的 magpie / OpenCode 供应商插件�
 
 ## 安装
 
-在 magpie 里添加插件文件夹（就地加载，不安装依赖）：
+从 GitHub 安装（就地拉取，magpie 会自动更新到默认分支最新提交）：
+
+```powershell
+magpie plugin add nircikt/magpie-perchai
+magpie plugin login perchai
+magpie plugin
+```
+
+或本地文件夹就地加载（不安装任何东西）：
 
 ```powershell
 magpie plugin add "D:\DSH NEXT\Harness\workspace\default-workspace\magpie-perchai"
