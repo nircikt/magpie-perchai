@@ -1,101 +1,94 @@
-// Perch AI 登录方式 —— 三条路
+// Perch AI 登录方式 —— 四条路（前三条不用手粘凭据）
 //
 //   1. 浏览器登录（默认推荐）：起隔离 Chromium，用户在窗口里登录 chat.perchai.app，
-//      插件从 CDP 抓下完整 cookie。已经登录过的日常浏览器不受影响（隔离 profile）。
-//   2. 从本机浏览器导入：日常浏览器已登录 → 直接解它的 cookie 库，免再登。
-//   3. 从 Perch 软件导入：桌面客户端 / CLI 已登录 → 读内存 / 配置文件，免再登。
+//      插件从 CDP 抓 cookie 并用 /api/perchai/account 实测校验
+//   2. 从本机浏览器导入：日常浏览器已登录 → 直接解 cookie 库（DPAPI + AES-256-GCM）
+//   3. 从 Perch 软件导入：桌面客户端 / CLI 已登录 → 进程内存 + 配置目录
+//   4. 手动粘贴 Cookie / Bearer：远程 / 无浏览器环境的兜底
 //
-// ⚠ 铁律（参考 magpie-ref-1111 的 HOOKS §四·陷阱 1）：authorize() 必须立刻返回，
-//   真正等用户的动作放在 callback() 里。findBrowser() 查注册表是同步阻塞的，
-//   必须在 callback 里跑。
-// ⚠ 浏览器登录必须 opened: true + method: "auto"，否则 magpie 会自己再开一个系统浏览器。
+// ⚠ 两条宿主角色的铁律（宿主 0.1.5560 内嵌契约实测）：
+//   · authorize() 必须立刻返回，真正等用户的动作放 callback()（否则登录 UI 死锁）
+//   · callback 的签名是 callback(code, { signal })，**signal 在第二个参数对象里**；
+//     0.1.0 写成 callback(_url, _input, signal) 永远拿到 undefined，取消根本传不进来
+//   · 成功项顶层给 key/access，metadata 存会话维度；type:"success" 最后写
 
 import { openPerchBrowserLogin, findBrowser } from "./browser.mjs"
 import { importFromBrowser, importFromPerchApp } from "./import.mjs"
+import { cleanSecret, resolveFetch, verifyCredential } from "./http.mjs"
 
 /** 登录成功时给宿主的账号对象 */
-function authOf(cookie, info = {}) {
-  return {
-    type: "success",
-    key: cookie,
+export function authOf(secret, { authMode = "cookie", email, plan, source, label, expiresAt, autoRelogin = false } = {}) {
+  const record = {
+    key: secret,
     metadata: {
-      authMode: "cookie",
-      accountId: info.email ?? info.accountId ?? undefined,
-      email: info.email ?? undefined,
-      plan: info.plan ?? undefined,
-      ...(info.source ? { source: info.source } : {}),
-      ...(info.label ? { label: info.label } : {}),
+      authMode,
+      ...(email ? { accountId: email, email } : {}),
+      ...(plan ? { plan } : {}),
+      ...(source ? { source } : {}),
+      ...(label ? { label } : {}),
       importedAt: Date.now(),
     },
   }
+  // expires 只在用户显式开启「自动续登」时声明：否则宿主会按到期时间调度 refresh，
+  // 而 Perch 没有公开 refresh 端点，声明了反倒是给自己挖坑。
+  if (autoRelogin && Number.isFinite(expiresAt) && expiresAt > Date.now()) record.expires = expiresAt
+  // type 最后写，防 recordOf 覆盖（BUG #3）
+  record.type = "success"
+  return record
 }
 
-/** 用 /api/perchai/account 验一段凭据；返回归一化的结果 */
-async function verifyAgainstPerch(secret, authMode, options) {
-  const base = String(options?.baseUrl ?? "https://chat.perchai.app").trim().replace(/\/+$/, "")
-  const headers = authMode === "cookie"
-    ? { accept: "application/json", cookie: secret }
-    : { accept: "application/json", authorization: `Bearer ${secret}` }
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 15_000)
-  try {
-    const res = await fetch(`${base}/api/perchai/account`, { method: "GET", headers, signal: controller.signal })
-    const text = await res.text().catch(() => "")
-    let data = {}
-    try { data = text ? JSON.parse(text) : {} } catch {}
-    if (!res.ok) return { ok: false, status: res.status, error: data?.error ?? `HTTP ${res.status}` }
-    if (!data?.ok || !data?.session) return { ok: false, status: res.status, error: data?.error ?? "session missing" }
-    return {
-      ok: true,
-      status: res.status,
-      email: data.profile?.email ?? data.session?.email ?? undefined,
-      plan: data.session?.planCode ?? undefined,
-    }
-  } catch (err) {
-    return { ok: false, status: 0, error: String(err?.message ?? err) }
-  } finally {
-    clearTimeout(timer)
-  }
+function describeVerifyFailure(v) {
+  if (!v) return "校验没有返回结果"
+  if (v.status === 401 || v.status === 403) return "Perch AI 拒绝了这个凭据（未登录或已失效）"
+  if (v.status === 0) return v.error ?? "连不上 Perch AI（网络或代理）"
+  return `${v.error ?? "未知原因"}（HTTP ${v.status ?? "?"}）`
 }
 
-export function methods(input, options) {
+export function methods(input, options = {}) {
+  const fetchImpl = resolveFetch(options?.fetch)
+  const verify = (secret, authMode) => verifyCredential(secret, authMode, options, fetchImpl)
+  const autoRelogin = options?.autoRelogin === true
   const list = []
 
-  // ① 浏览器登录（隔离窗口，默认推荐）
+  // ① 浏览器登录（隔离窗口，推荐）
   list.push({
     type: "oauth",
     label: "浏览器登录（打开独立窗口）",
     async authorize() {
       return {
-        // url 交给 callback 里的受控浏览器去导航；opened 防止 magpie 再开系统浏览器
+        // url 交给 callback 里的受控浏览器导航；opened 防宿主再开系统浏览器
         url: "",
         opened: true,
         method: "auto",
         instructions:
           "1) 会打开一个独立的浏览器窗口（不碰你日常浏览器的登录态）\n" +
           "2) 在窗口里登录 chat.perchai.app（邮箱验证码或第三方登录都行）\n" +
-          "3) 登录成功后窗口自动关闭，回到 magpie 即可",
-        async callback(_url, _input, signal) {
+          "3) 登录成功并通过校验后窗口自动关闭，回到 magpie 即可",
+        async callback(_code, ctx = {}) {
+          const signal = ctx?.signal ?? null
           const browser = findBrowser()
           if (!browser) {
-            throw new Error(
-              "没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）。请装一个，或改用「从本机浏览器导入」。",
-            )
+            throw new Error("没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）。请装一个，或改用「从本机浏览器导入」。")
           }
-          // ⚠ 校验在窗口内部完成（openPerchBrowserLogin 只在 API 实测通过后才返回），
-          //   避免抓到登录前的 CSRF cookie 就提前收工。
-          const { cookie, browser: name, cookies, email, plan } = await openPerchBrowserLogin({
+          const out = await openPerchBrowserLogin({
             browser,
-            verify: (c) => verifyAgainstPerch(c, "cookie", options),
+            verify: (cookie) => verify(cookie, "cookie"),
             signal,
           })
-          return authOf(cookie, { email, plan, source: `${name} 隔离窗口（${cookies} 条 cookie）` })
+          return authOf(out.cookie, {
+            authMode: "cookie",
+            email: out.email,
+            plan: out.plan,
+            source: `${out.browser} 隔离窗口（${out.cookies} 条 cookie）`,
+            expiresAt: out.expiresAt,
+            autoRelogin,
+          })
         },
       }
     },
   })
 
-  // ② 从本机浏览器导入（日常浏览器已登录 → 免再登）
+  // ② 从本机浏览器导入
   list.push({
     type: "oauth",
     label: "从本机浏览器导入（Chrome / Edge 已登录过）",
@@ -105,18 +98,26 @@ export function methods(input, options) {
         opened: true,
         method: "auto",
         instructions: "正在扫描本机 Chrome / Edge 的登录态，已登录 chat.perchai.app 的 profile 会被直接读取…",
-        async callback() {
-          const { cookie, label, cookies } = await importFromBrowser(
-            (secret) => verifyAgainstPerch(secret, "cookie", options),
-          )
-          const v = await verifyAgainstPerch(cookie, "cookie", options)
-          return authOf(cookie, { email: v.email, plan: v.plan, source: `${label}（${cookies} 条 cookie）` })
+        async callback(_code, ctx = {}) {
+          const signal = ctx?.signal ?? null
+          if (signal?.aborted) throw Object.assign(new Error("登录已取消"), { name: "AbortError" })
+          const found = await importFromBrowser(verify, { signal })
+          const v = await verify(found.cookie, "cookie")
+          if (!v.ok) throw new Error(`读取到的 cookie 未通过校验：${describeVerifyFailure(v)}`)
+          return authOf(found.cookie, {
+            authMode: "cookie",
+            email: v.email ?? found.email,
+            plan: v.plan ?? found.plan,
+            source: `${found.label}（${found.cookies} 条 cookie）`,
+            expiresAt: Number.isFinite(found.expiresAt) ? found.expiresAt : v.expiresAt,
+            autoRelogin,
+          })
         },
       }
     },
   })
 
-  // ③ 从 Perch 软件导入（客户端 / CLI 已登录 → 免再登）
+  // ③ 从 Perch 软件导入
   list.push({
     type: "oauth",
     label: "从 Perch 软件导入（客户端 / CLI 已登录）",
@@ -125,17 +126,21 @@ export function methods(input, options) {
         url: "",
         opened: true,
         method: "auto",
-        instructions: "正在读取本机 Perch 客户端 / CLI 的登录态（进程内存与配置文件）…",
-        async callback() {
-          const found = await importFromPerchApp(
-            (secret, authMode) => verifyAgainstPerch(secret, authMode, options),
-          )
-          const v = await verifyAgainstPerch(found.secret, found.authMode, options)
-          const cookie = found.authMode === "cookie" ? found.secret : found.secret
-          return authOf(cookie, {
+        instructions: "正在读取本机 Perch 客户端 / CLI 的登录态（进程内存与配置目录）…",
+        async callback(_code, ctx = {}) {
+          const signal = ctx?.signal ?? null
+          if (signal?.aborted) throw Object.assign(new Error("登录已取消"), { name: "AbortError" })
+          const found = await importFromPerchApp(verify, { signal })
+          const v = await verify(found.secret, found.authMode)
+          if (!v.ok) throw new Error(`读取到的凭据未通过校验：${describeVerifyFailure(v)}`)
+          return authOf(found.secret, {
+            // ⚠ 必须跟着实际校验方式走：Bearer 凭据写成 cookie 会让后续请求全 401
+            authMode: found.authMode,
             email: v.email,
             plan: v.plan,
             source: `${found.source}（${found.authMode}）`,
+            expiresAt: v.expiresAt,
+            autoRelogin,
           })
         },
       }
@@ -144,25 +149,43 @@ export function methods(input, options) {
 
   // ④ 手动粘贴（兜底：远程 / 无浏览器环境）
   list.push({
-    type: "oauth",
-    label: "手动粘贴 Cookie / Token",
-    async authorize() {
-      return {
-        url: "",
-        opened: true,
-        method: "auto",
-        instructions:
-          "在弹出的输入流程里粘贴：\n" +
-          "· 日常浏览器里 chat.perchai.app 请求的完整 Cookie 头，或\n" +
-          "· Perch CLI 的 Bearer token",
-        async callback() {
-          throw new Error("请使用 magpie 的 API key 登录方式粘贴凭据（选「手动粘贴」的 api 方式）。")
-        },
-      }
+    type: "api",
+    label: "手动粘贴 Cookie / Token（兜底）",
+    prompts: [
+      {
+        type: "select",
+        key: "mode",
+        message: "认证方式",
+        options: [
+          { label: "网页登录态 Cookie", value: "cookie", hint: "chat.perchai.app" },
+          { label: "CLI Bearer Token", value: "bearer", hint: "Perch Terminal" },
+        ],
+      },
+      {
+        type: "password",
+        key: "secret",
+        message: "Cookie 请求头或 Bearer Token",
+        placeholder: "粘贴完整 Cookie 或 token",
+      },
+    ],
+    async authorize(inputs) {
+      const mode = inputs?.mode === "cookie" ? "cookie" : "bearer"
+      const secret = cleanSecret(inputs?.secret)
+      if (!secret) return { type: "failed", error: "请先填写 Cookie 或 token。" }
+      const v = await verify(secret, mode)
+      if (!v.ok) return { type: "failed", error: `${describeVerifyFailure(v)}。请确认已登录 chat.perchai.app 后重新复制。` }
+      return authOf(secret, {
+        authMode: mode,
+        email: v.email,
+        plan: v.plan,
+        source: "手动粘贴",
+        expiresAt: v.expiresAt,
+        autoRelogin,
+      })
     },
   })
 
   return list
 }
 
-export const _internal = { verifyAgainstPerch, authOf }
+export const _internal = { authOf, describeVerifyFailure }

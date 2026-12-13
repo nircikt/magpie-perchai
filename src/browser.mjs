@@ -1,31 +1,25 @@
 // 受控浏览器登录 Perch —— 起一个隔离 Chromium，用户在里面登录 chat.perchai.app，
-// 插件从 CDP 持续读 cookie，直到「强会话 cookie 存在 + 已认证 API 请求出现过 + 插件侧 API 校验通过」。
+// 插件从 CDP 持续读 cookie，直到「强会话 cookie 存在 + 已认证 API 200 出现过 + 插件侧 API 校验通过」。
 //
-// ⚠⚠ 成功判定铁律（实测教训）：
-//   页面**登录前**就会请求 /api/perchai/account（401）并种下 __Host- CSRF cookie。
-//   所以「看到过 account 请求」和「有 __Host- cookie」都**不能**当成功信号 ——
-//   那会让窗口在用户还没登录时就提前返回，抓到的只有 CSRF，校验 401，
-//   用户看到的就是「登录了还是读取不到登录状态」。
-//   正确条件（三条同时满足）：
-//     1. 某个 /api/perchai/* 响应状态码为 **200**（登录前是 401/403）
-//     2. 存在强会话 cookie：sb-*（Supabase）/ *auth-token* / *session-token* ——
-//        排除 perch_lang（语言偏好）和 __Host-*（CSRF）
-//     3. 用抓到的 Cookie 串调 /api/perchai/account 实测 **200**
-//   校验不过就一直等，最多 10 分钟；等太久自动 reload 一次页面触发 account 请求。
+// 成功判定铁律（实测教训）：
+//   页面**登录前**就会请求 /api/perchai/account（401）并种下 __Host- CSRF cookie，
+//   所以「看到过 account 请求」和「有 __Host- cookie」都不能当成功信号。
+//   三条同时满足才算成功：/api/perchai/* 出过 200 + 有强会话 cookie + verify() 实测通过。
 //
-// 其余约定与参考仓库（magpie-ref-1111）一致：
-//   · 钩子在 Page.navigate 之前装好（先开 about:blank）
-//   · 一次性 profile，不碰日常浏览器；窗口关闭即销毁
-//   · 不依赖第三方包（Node 22+ 全局 WebSocket）
+// 收尾铁律（0.1.0 缺陷 A9 实测）：
+//   0.1.0 先 ws.close() 再尝试 Browser.close，而守卫是 `ws.readyState === 1`，
+//   关闭后 readyState 已是 2 → Browser.close 从不发送；child.kill() 只杀启动器，
+//   于是浏览器进程活着、临时 profile 删不掉（实测残留 8 个进程 + 47MB 目录）。
+//   正确顺序：**先关浏览器**（页面 ws → 浏览器陪 ws → 等端口死 → taskkill /T 兜底），
+//   再关 ws，最后带重试删 profile。
 //
-// 诊断：console.log 会被 magpie 以 `plugin: …` 记进日志 —— 关键节点都留一行。
+// 其余约定：钩子在 Page.navigate 之前装好、一次性 profile、不依赖第三方包、日志走 console。
 
-import { spawn } from "node:child_process"
-import { existsSync, mkdtempSync, rmSync } from "node:fs"
+import { spawn, execFileSync } from "node:child_process"
+import { existsSync, mkdtempSync, rmSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { createServer } from "node:net"
-import { execFileSync } from "node:child_process"
 
 const WIN_EXES = [
   "chrome.exe",
@@ -40,10 +34,10 @@ const WIN_EXES = [
 
 export const LOGIN_URL = "https://chat.perchai.app/"
 export const APP_HOST = "chat.perchai.app"
-/** cookie 归属判定：host 本身或 registrable domain（.perchai.app 也算） */
+/** cookie 归属判定：host 本身或父域（.perchai.app 也算） */
 export const PERCH_DOMAIN_RE = /(^|\.)perchai\.app$/i
 /** 强会话 cookie：能证明「登录过」的名字特征 */
-export const SESSION_COOKIE_RE = /(^sb-|auth-token|auth\.token|session-token|_session|session=|^[a-z-]*session$)/i
+export const SESSION_COOKIE_RE = /(^sb-|auth-token|auth\.token|session-token|_session)/i
 /** 明确**不是**会话的名字（登录前就存在） */
 const NON_SESSION_RE = /(csrf|perch_lang|locale|theme|^__host-)/i
 
@@ -89,14 +83,13 @@ export function registryAppPath(exe) {
         const out = execFileSync("reg", ["query", `${root}\\${tail}`, "/ve"], {
           encoding: "utf8",
           timeout: 5000,
+          windowsHide: true,
           stdio: ["ignore", "pipe", "ignore"],
         })
         const line = out.split("\n").find((l) => /REG_SZ/i.test(l))
         const path = line?.split("REG_SZ")[1]?.trim()
         if (path && existsSync(path)) return path
-      } catch {
-        /* 没有这个键 */
-      }
+      } catch { /* 没有这个键 */ }
     }
   }
   return ""
@@ -108,9 +101,7 @@ export function browserCandidates({ platform = process.platform, env = process.e
   const local = env.LOCALAPPDATA || ""
   const pf = env.PROGRAMFILES || ""
   const pf86 = env["PROGRAMFILES(X86)"] || env["ProgramFiles(x86)"] || ""
-  const add = (list, name, path) => {
-    if (path) list.push({ name, path })
-  }
+  const add = (list, name, path) => { if (path) list.push({ name, path }) }
   if (platform === "win32") {
     const list = []
     for (const exe of WIN_EXES) {
@@ -150,7 +141,7 @@ export function browserCandidates({ platform = process.platform, env = process.e
 function dedupe(list) {
   const seen = new Set()
   return list.filter((x) => {
-    const key = x.path.toLowerCase()
+    const key = String(x.path).toLowerCase()
     if (seen.has(key)) return false
     seen.add(key)
     return true
@@ -160,7 +151,6 @@ function dedupe(list) {
 let browserCache = null
 let browserCached = false
 
-/** 第一个真实存在的候选；结果进程内缓存（注册表查询同步阻塞） */
 export function findBrowser({ platform = process.platform, env = process.env, exists = existsSync, lookup = registryAppPath } = {}) {
   if (browserCached) return browserCache
   browserCache = browserCandidates({ platform, env, lookup }).find((b) => exists(b.path)) ?? null
@@ -192,7 +182,6 @@ export function cookieHeaderFrom(cdpCookies) {
   return list.map((c) => `${c.name}=${c.value}`).join("; ")
 }
 
-/** 归属判定：cookie 的 domain 与页面 hostname 相等或为其父域（.perchai.app 也算） */
 export function isPerchCookie(c, hostname = APP_HOST) {
   const d = String(c?.domain ?? "").replace(/^\./, "").toLowerCase()
   const h = String(hostname).toLowerCase()
@@ -200,11 +189,24 @@ export function isPerchCookie(c, hostname = APP_HOST) {
   return d === h || h.endsWith(`.${d}`)
 }
 
-/** 强会话判定：存在能证明「已登录」的 cookie（排除 CSRF / 语言偏好） */
 export function hasStrongSessionCookie(cdpCookies, hostname = APP_HOST) {
   return (cdpCookies ?? []).some(
     (c) => isPerchCookie(c, hostname) && SESSION_COOKIE_RE.test(String(c.name ?? "")) && !NON_SESSION_RE.test(String(c.name ?? "")),
   )
+}
+
+/** 会话 cookie 里最早的到期时间（ms）—— 用于可选的提前续登 */
+export function sessionExpiryOf(cdpCookies, hostname = APP_HOST) {
+  let min = Infinity
+  for (const c of cdpCookies ?? []) {
+    if (!isPerchCookie(c, hostname)) continue
+    if (!SESSION_COOKIE_RE.test(String(c.name ?? "")) || NON_SESSION_RE.test(String(c.name ?? ""))) continue
+    const exp = Number(c?.expires)
+    if (!Number.isFinite(exp) || exp <= 0) continue // 会话 cookie（无 expires）不参与
+    const ms = exp < 1e11 ? exp * 1000 : exp
+    if (ms > Date.now() && ms < min) min = ms
+  }
+  return Number.isFinite(min) ? min : undefined
 }
 
 async function getJson(url, timeoutMs = 3000) {
@@ -219,22 +221,64 @@ async function getJson(url, timeoutMs = 3000) {
   }
 }
 
+function abortError(message = "登录已取消") {
+  const e = new Error(message)
+  e.name = "AbortError"
+  return e
+}
+
+/** 端口还活着？（DevToolsActivePort 里记的端口能连上即认为浏览器还在） */
+async function portAlive(profile) {
+  try {
+    const f = join(profile, "DevToolsActivePort")
+    if (!existsSync(f)) return false
+    const port = readFileSync(f, "utf8").split("\n")[0]?.trim()
+    if (!port) return false
+    await getJson(`http://127.0.0.1:${port}/json/version`, 800)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 强杀整个进程树（Chrome 的启动器会立刻退出，真正浏览器是它的子进程） */
+function killTree(pid) {
+  if (!Number.isFinite(pid)) return
+  try {
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { timeout: 10_000, windowsHide: true, stdio: "ignore" })
+    } else {
+      try { process.kill(pid, "SIGKILL") } catch {}
+    }
+  } catch { /* 已经死了 */ }
+}
+
+/** 删临时 profile：Chrome 退出后句柄可能还没释放，重试几次 */
+function removeProfile(profile, attempts = 8) {
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      rmSync(profile, { recursive: true, force: true })
+      if (!existsSync(profile)) return true
+    } catch { /* 下一轮 */ }
+  }
+  return !existsSync(profile)
+}
+
 /**
  * 打开受控浏览器，等用户完成登录，返回**经过 API 校验**的完整 Cookie 串。
  *
  * @param {object} o
  * @param {{name:string,path:string}} o.browser
  * @param {(cookie:string)=>Promise<{ok:boolean,status:number,error?:string,email?:string,plan?:string}>} o.verify
- *   插件侧实测校验（GET /api/perchai/account）。校验通过才算登录成功。
  * @param {number} [o.timeoutMs] 默认 10 分钟
  * @param {AbortSignal} [o.signal]
- * @returns {Promise<{cookie:string, browser:string, cookies:number, email?:string, plan?:string}>}
+ * @returns {Promise<{cookie:string, browser:string, cookies:number, email?:string, plan?:string, expiresAt?:number}>}
  */
 export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_URL, timeoutMs = 10 * 60_000, signal } = {}) {
-  if (!browser?.path) {
-    throw new Error("没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）")
-  }
+  if (!browser?.path) throw new Error("没有找到可用的 Chromium 内核浏览器（Chrome / Edge / 360 / QQ 浏览器都行）")
   if (typeof verify !== "function") throw new Error("internal: verify() is required")
+  if (signal?.aborted) throw abortError()
+
   const origin = new URL(loginUrl).origin
   const hostname = new URL(loginUrl).hostname
   const apiPrefix = `${origin}/api/perchai/`
@@ -259,45 +303,71 @@ export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_
     { stdio: "ignore", windowsHide: false },
   )
 
-  // ⚠ Chrome 的启动器进程会立刻退出（exitCode=0），真正的浏览器进程带着调试端口继续活着 ——
-  //   绝不能把「直接子进程退出」当「用户关窗」（实测教训）。关窗判定只认 CDP 连接关闭。
-  let ws = null
+  // Chrome 的启动器进程会立刻退出（exitCode=0），真正的浏览器带着调试端口继续活着。
+  // 所以关窗判定只认 CDP 连接关闭，绝不能拿「直接子进程退出」当用户关窗。
+  let pageWs = null
+  let browserWsUrl = ""
   let nextId = 0
   let wsClosed = false
   let lastCookies = []
+  let closedByUs = false
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+  const deadline = Date.now() + timeoutMs
 
-  const cleanup = () => {
-    // 用 CDP Browser.close 真正关掉整个浏览器（child.kill 只能杀启动器）
+  const cleanup = async () => {
+    if (closedByUs) return
+    closedByUs = true
+    // ① 先真正关掉浏览器：页面 ws → 浏览器陪 ws → 等端口死 → taskkill /T 兜底
     try {
-      if (ws && ws.readyState === 1) {
-        try { ws.send(JSON.stringify({ id: ++nextId, method: "Browser.close" })) } catch {}
+      if (pageWs && pageWs.readyState === 1) {
+        try { pageWs.send(JSON.stringify({ id: ++nextId, method: "Browser.close" })) } catch {}
       }
     } catch {}
+    if (await portAlive(profile)) {
+      try {
+        const ws = new WebSocket(browserWsUrl)
+        await new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error("ws timeout")), 2000)
+          ws.addEventListener("open", () => { clearTimeout(t); resolve() }, { once: true })
+          ws.addEventListener("error", () => { clearTimeout(t); reject(new Error("ws error")) }, { once: true })
+        })
+        ws.send(JSON.stringify({ id: 1, method: "Browser.close" }))
+        await sleep(300)
+      } catch { /* 端口可能已经死了 */ }
+    }
+    for (let i = 0; i < 12 && await portAlive(profile); i += 1) await sleep(200)
+    if (await portAlive(profile)) killTree(child.pid)
+    for (let i = 0; i < 10 && await portAlive(profile); i += 1) await sleep(200)
+    // ② 再关 CDP socket（顺序反了会让 Browser.close 永远发不出去）
+    try { pageWs?.close() } catch {}
+    // ③ 最后删 profile（Chrome 句柄释放有延迟，带重试）
+    if (!removeProfile(profile)) {
+      try { killTree(child.pid) } catch {}
+      if (!removeProfile(profile, 10)) console.log("[perchai] warning: 临时 profile 未能删除（Chrome 仍占用）")
+    }
     try { child.kill() } catch {}
-    try { rmSync(profile, { recursive: true, force: true }) } catch {}
   }
-
-  const deadline = Date.now() + timeoutMs
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
   try {
     // 等调试端口就绪
-    let pageWs = ""
+    let pageWsUrl = ""
     while (Date.now() < deadline) {
-      if (signal?.aborted) throw new Error("登录已取消")
+      if (signal?.aborted) throw abortError()
       try {
+        const version = await getJson(`http://127.0.0.1:${port}/json/version`, 1000)
+        browserWsUrl = version?.webSocketDebuggerUrl ?? ""
         const pages = await getJson(`http://127.0.0.1:${port}/json/list`, 1000)
-        pageWs = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
-        if (pageWs) break
-      } catch {}
+        pageWsUrl = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl)?.webSocketDebuggerUrl ?? ""
+        if (pageWsUrl) break
+      } catch { /* 还没起来 */ }
       await sleep(300)
     }
-    if (!pageWs) throw new Error("受控浏览器没有打开调试端口（可能被安全软件拦截），请换一个 Chromium 内核浏览器再试。")
+    if (!pageWsUrl) throw new Error("受控浏览器没有打开调试端口（可能被安全软件拦截），请换一个 Chromium 内核浏览器再试。")
 
-    ws = new WebSocket(pageWs)
+    pageWs = new WebSocket(pageWsUrl)
     await new Promise((resolve, reject) => {
-      ws.addEventListener("open", resolve, { once: true })
-      ws.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
+      pageWs.addEventListener("open", resolve, { once: true })
+      pageWs.addEventListener("error", () => reject(new Error("CDP WebSocket 连不上")), { once: true })
     })
 
     const pending = new Map()
@@ -311,7 +381,7 @@ export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_
         timer.unref?.()
         pending.set(id, { resolve, reject, timer })
         try {
-          ws.send(JSON.stringify({ id, method, params }))
+          pageWs.send(JSON.stringify({ id, method, params }))
         } catch (err) {
           clearTimeout(timer)
           pending.delete(id)
@@ -337,12 +407,9 @@ export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_
         const res = msg.params?.response ?? {}
         const u = String(res.url ?? "")
         const status = Number(res.status ?? 0)
-        if (u.startsWith(apiPrefix) && status === 200) {
-          sawApi200 = true
-        }
+        if (u.startsWith(apiPrefix) && status === 200) sawApi200 = true
       }
     }
-
     const failPending = () => {
       wsClosed = true
       for (const [, waiting] of pending) {
@@ -352,10 +419,9 @@ export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_
       pending.clear()
     }
 
-    ws.addEventListener("message", onMessage)
-    ws.addEventListener("close", failPending)
+    pageWs.addEventListener("message", onMessage)
+    pageWs.addEventListener("close", failPending)
 
-    /** 拉一次登录页 origin 的全量 cookie（含父域） */
     const grabCookies = async () => {
       try {
         const r = await send("Storage.getCookies", { urls: [loginUrl] }, 8000)
@@ -365,86 +431,85 @@ export async function openPerchBrowserLogin({ browser, verify, loginUrl = LOGIN_
       }
     }
 
-    try {
-      // 钩子在导航前装好
-      await send("Network.enable").catch(() => {})
-      await send("Page.addScriptToEvaluateOnNewDocument", {
-        source: "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
-      }).catch(() => {})
-      await send("Page.navigate", { url: loginUrl }).catch(() => {})
+    await send("Network.enable").catch(() => {})
+    await send("Page.addScriptToEvaluateOnNewDocument", {
+      source: "Object.defineProperty(navigator,'webdriver',{get:()=>undefined})",
+    }).catch(() => {})
+    await send("Page.navigate", { url: loginUrl }).catch(() => {})
 
-      console.log("[perchai] login window opened, waiting for sign-in + verified API 200 ...")
+    console.log("[perchai] login window opened, waiting for sign-in + verified API 200 ...")
 
-      let strongSince = 0
-      let reloaded = false
-      let lastVerifyErr = ""
-      let verifyTries = 0
-      const SETTLE_MS = 1200
+    let strongSince = 0
+    let reloaded = false
+    let lastVerifyErr = ""
+    let verifyTries = 0
+    const SETTLE_MS = 1200
 
-      while (Date.now() < deadline) {
-        if (signal?.aborted) throw new Error("登录已取消")
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw abortError()
 
-        // CDP 连接关闭 = 浏览器真的没了（用户关窗 / 崩溃）。最后一搏：用上次抓到的 cookie 直接校验
-        if (wsClosed) {
-          if (lastCookies.length) {
-            const cookie = cookieHeaderFrom(lastCookies)
-            const v = await verify(cookie).catch((err) => ({ ok: false, status: 0, error: String(err?.message ?? err) }))
-            if (v.ok) {
-              console.log("[perchai] browser closed; last captured cookies verified ok")
-              return { cookie, browser: browser.name, cookies: lastCookies.length, email: v.email, plan: v.plan }
-            }
-          }
-          throw new Error("浏览器窗口被关闭了，还没有拿到通过校验的 Perch AI 登录态。请重新点一次登录并完成登录。")
-        }
-
-        const cookies = await grabCookies()
-        lastCookies = cookies
-        const strong = hasStrongSessionCookie(cookies, hostname)
-        if (strong && !strongSince) {
-          strongSince = Date.now()
-          const names = cookies.filter((c) => SESSION_COOKIE_RE.test(c.name) && !NON_SESSION_RE.test(c.name)).map((c) => c.name).slice(0, 6).join(",")
-          console.log(`[perchai] strong session cookie seen (${names}); waiting for a 200 from /api/perchai/*`)
-        }
-
-        // 触发条件：强会话 cookie + （已看到 200，或等了 15 秒还没等到就主动 reload 一次）
-        if (strong && (sawApi200 || (Date.now() - strongSince > 15_000 && !reloaded))) {
-          if (!sawApi200) {
-            console.log("[perchai] no 200 yet; reloading once to trigger /api/perchai/account")
-            reloaded = true
-            await send("Page.navigate", { url: loginUrl }).catch(() => {})
-            await sleep(SETTLE_MS)
-            continue
-          }
-          // 让 cookie 写入与响应收尾稳定一下
-          await sleep(Math.min(SETTLE_MS, 1500))
-          const fresh = await grabCookies()
-          const cookie = cookieHeaderFrom(fresh.length ? fresh : cookies)
+      // CDP 连接关闭 = 浏览器真的没了（用户关窗 / 崩溃）。最后一搏：用上次抓到的 cookie 直接校验
+      if (wsClosed) {
+        if (lastCookies.length) {
+          const cookie = cookieHeaderFrom(lastCookies)
           const v = await verify(cookie).catch((err) => ({ ok: false, status: 0, error: String(err?.message ?? err) }))
           if (v.ok) {
-            console.log(`[perchai] login verified (ok, ${fresh.length} cookies, plan=${v.plan ?? "?"})`)
-            return { cookie, browser: browser.name, cookies: fresh.length, email: v.email, plan: v.plan }
-          }
-          verifyTries += 1
-          lastVerifyErr = v.error ?? `HTTP ${v.status}`
-          console.log(`[perchai] verify attempt ${verifyTries} failed: ${lastVerifyErr}; keep polling`)
-          // 校验失败但 cookie 还在：8 秒后重试；三次失败后强制 reload 一次
-          if (verifyTries % 3 === 0 && !reloaded) {
-            reloaded = true
-            await send("Page.navigate", { url: loginUrl }).catch(() => {})
+            console.log("[perchai] browser closed; last captured cookies verified ok")
+            return {
+              cookie, browser: browser.name, cookies: lastCookies.length,
+              email: v.email, plan: v.plan, expiresAt: sessionExpiryOf(lastCookies, hostname),
+            }
           }
         }
-
-        await sleep(1000)
+        throw new Error("浏览器窗口被关闭了，还没有拿到通过校验的 Perch AI 登录态。请重新点一次登录并完成登录。")
       }
 
-      throw new Error(`等了 ${Math.round(timeoutMs / 1000)} 秒还没完成登录。${lastVerifyErr ? `最后一次校验错误：${lastVerifyErr}。` : ""}可以重新点一次登录。`)
-    } finally {
-      ws.removeEventListener("message", onMessage)
-      ws.removeEventListener("close", failPending)
-      failPending()
-      try { ws.close() } catch {}
+      const cookies = await grabCookies()
+      lastCookies = cookies
+      const strong = hasStrongSessionCookie(cookies, hostname)
+      if (strong && !strongSince) {
+        strongSince = Date.now()
+        const names = cookies.filter((c) => SESSION_COOKIE_RE.test(c.name) && !NON_SESSION_RE.test(c.name)).map((c) => c.name).slice(0, 6).join(",")
+        console.log(`[perchai] strong session cookie seen (${names}); waiting for a 200 from /api/perchai/*`)
+      }
+
+      if (strong && (sawApi200 || (Date.now() - strongSince > 15_000 && !reloaded))) {
+        if (!sawApi200) {
+          console.log("[perchai] no 200 yet; reloading once to trigger /api/perchai/account")
+          reloaded = true
+          await send("Page.navigate", { url: loginUrl }).catch(() => {})
+          await sleep(SETTLE_MS)
+          continue
+        }
+        await sleep(Math.min(SETTLE_MS, 1500))
+        const fresh = await grabCookies()
+        const cookie = cookieHeaderFrom(fresh.length ? fresh : cookies)
+        const v = await verify(cookie).catch((err) => ({ ok: false, status: 0, error: String(err?.message ?? err) }))
+        if (v.ok) {
+          console.log(`[perchai] login verified (ok, ${fresh.length} cookies, plan=${v.plan ?? "?"})`)
+          return {
+            cookie, browser: browser.name, cookies: fresh.length,
+            email: v.email, plan: v.plan,
+            expiresAt: sessionExpiryOf(fresh.length ? fresh : cookies, hostname),
+          }
+        }
+        verifyTries += 1
+        lastVerifyErr = v.error ?? `HTTP ${v.status}`
+        console.log(`[perchai] verify attempt ${verifyTries} failed: ${lastVerifyErr}; keep polling`)
+        if (verifyTries % 3 === 0 && !reloaded) {
+          reloaded = true
+          await send("Page.navigate", { url: loginUrl }).catch(() => {})
+        }
+      }
+
+      await sleep(1000)
     }
+
+    throw new Error(`等了 ${Math.round(timeoutMs / 1000)} 秒还没完成登录。${lastVerifyErr ? `最后一次校验错误：${lastVerifyErr}。` : ""}可以重新点一次登录。`)
   } finally {
-    cleanup()
+    try { pageWs?.removeEventListener?.("close", () => {}) } catch {}
+    await cleanup()
   }
 }
+
+export const _internal = { freePort, abortError, portAlive, killTree, removeProfile, sessionExpiryOf }

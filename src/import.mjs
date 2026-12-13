@@ -28,6 +28,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import nodeCrypto from "node:crypto"
 
+import { APP_HOST, SESSION_COOKIE_RE } from "./browser.mjs"
+
 const PERCH_HOST = "perchai.app"
 
 // ═══ DPAPI（PowerShell，全 ASCII） ═══════════════════════════════════
@@ -173,9 +175,18 @@ export async function readPerchCookiesFromProfile(profileDir, { exists = existsS
       if (exists(side)) { try { copyFileSync(side, copy + suffix) } catch {} }
     }
     const db = await openSqlite(copy)
+    const where = "host_key IN (?, ?, ?) OR host_key LIKE ?"
+    const args = [PERCH_HOST, `.${PERCH_HOST}`, `chat.${PERCH_HOST}`, `%.${PERCH_HOST}`]
     let rows
     try {
-      rows = db.prepare("SELECT name, value, encrypted_value, host_key, path FROM cookies WHERE host_key LIKE ?").all(`%${PERCH_HOST}`)
+      // host_key 精确匹配 + 父域前缀，**不要**只写 LIKE '%perchai.app'
+      // （那会命中 evilperchai.app；SQL 与 isPerchCookie 的口径必须一致）
+      try {
+        rows = db.prepare(`SELECT name, value, encrypted_value, host_key, path, expires_utc FROM cookies WHERE ${where}`).all(...args)
+      } catch {
+        // 老/精简 schema 没有 expires_utc（测试夹具就是这种）
+        rows = db.prepare(`SELECT name, value, encrypted_value, host_key, path FROM cookies WHERE ${where}`).all(...args)
+      }
     } finally {
       try { db.close() } catch {}
     }
@@ -189,6 +200,7 @@ export async function readPerchCookiesFromProfile(profileDir, { exists = existsS
     for (const row of rows) {
       const name = String(row.name ?? "")
       if (!name) continue
+      if (!isPerchHost(String(row.host_key ?? ""))) continue // SQL 与 JS 同一口径，双保险
       let value = String(row.value ?? "")
       if (!value) {
         const enc = row.encrypted_value
@@ -200,7 +212,10 @@ export async function readPerchCookiesFromProfile(profileDir, { exists = existsS
           if (plain) value = plain
         }
       }
-      if (value) out.push({ name, value, path: String(row.path ?? "/") })
+      if (value) {
+        const expires = chromeExpiryToMs(row.expires_utc)
+        out.push({ name, value, path: String(row.path ?? "/"), ...(expires ? { expires } : {}) })
+      }
     }
     if (!out.length && encryptedRows > 0) {
       const err = new Error(
@@ -223,18 +238,48 @@ export function cookieHeaderFromCookies(list) {
   return sorted.map((c) => `${c.name}=${c.value}`).join("; ")
 }
 
+/** SQL 与 JS 必须同一口径：host_key 属于 perchai.app 域树才算（排除 evilperchai.app） */
+export function isPerchHost(hostKey, hostname = APP_HOST) {
+  const d = String(hostKey ?? "").replace(/^\./, "").toLowerCase()
+  const h = String(hostname).toLowerCase()
+  if (!d || !h) return false
+  return d === h || h.endsWith(`.${d}`)
+}
+
+/** Chrome 的 expires_utc：1601 起的微秒 → epoch ms；0/无效返回 undefined（会话 cookie） */
+export function chromeExpiryToMs(v) {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return undefined
+  const ms = Math.round(n / 1000 - 11_644_473_600_000)
+  return ms > Date.now() ? ms : undefined
+}
+
+/** 会话 cookie 里最早的到期时间（ms），用于可选的提前续登 */
+export function cookieExpiryOf(list) {
+  let min = Infinity
+  for (const c of list ?? []) {
+    if (!SESSION_COOKIE_RE.test(String(c?.name ?? ""))) continue
+    const e = Number(c?.expires)
+    if (!Number.isFinite(e) || e <= 0) continue
+    const ms = e < 1e11 ? e * 1000 : e
+    if (ms > Date.now() && ms < min) min = ms
+  }
+  return Number.isFinite(min) ? min : undefined
+}
+
 /**
  * 路径 A：扫本机所有浏览器 profile，返回第一个能通过验证的 Cookie 串。
  * @param {(cookie:string)=>Promise<{ok:boolean,status:number,error?:string}>} verify
  * @returns {Promise<{cookie:string, label:string, cookies:number}>}
  */
-export async function importFromBrowser(verify) {
+export async function importFromBrowser(verify, { signal } = {}) {
   if (process.platform !== "win32") throw new Error("「从本机浏览器导入」目前只支持 Windows，请改用浏览器登录。")
   const profiles = browserProfileDirs()
   if (!profiles.length) throw new Error("本机没有找到 Chrome / Edge 的用户数据目录。")
 
   const failures = []
   for (const p of profiles) {
+    if (signal?.aborted) throw Object.assign(new Error("登录已取消"), { name: "AbortError" })
     let cookies = []
     try {
       cookies = await readPerchCookiesFromProfile(p.profileDir)
@@ -250,8 +295,18 @@ export async function importFromBrowser(verify) {
     if (!cookies.length) continue
     const cookie = cookieHeaderFromCookies(cookies)
     if (!cookie) continue
+    if (signal?.aborted) throw Object.assign(new Error("登录已取消"), { name: "AbortError" })
     const v = await verify(cookie).catch((err) => ({ ok: false, status: 0, error: String(err?.message ?? err) }))
-    if (v.ok) return { cookie, label: p.label, cookies: cookies.length }
+    if (v.ok) {
+      return {
+        cookie,
+        label: p.label,
+        cookies: cookies.length,
+        expiresAt: cookieExpiryOf(cookies),
+        email: v.email,
+        plan: v.plan,
+      }
+    }
     if (v.status === 401 || v.status === 403) failures.push(`${p.label}: cookie 已过期或不含 Perch 会话`)
     else failures.push(`${p.label}: ${v.error ?? `HTTP ${v.status}`}`)
   }
@@ -380,15 +435,15 @@ const SCAN_PS1 = [
   "",
 ].join("\r\n")
 
-function scanProcessFor(pid, needles) {
+function scanProcessFor(pid, needle) {
   const dir = mkdtempSync(join(tmpdir(), "magpie-perchai-scan-"))
   try {
     writeFileSync(join(dir, "Scan.cs"), CS, "utf8")
     writeFileSync(join(dir, "run.ps1"), SCAN_PS1, "utf8")
     const out = execFileSync(
       "powershell",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1"), String(pid), needles[0]],
-      { encoding: "utf8", windowsHide: true, timeout: 180_000, maxBuffer: 128 * 1024 * 1024 },
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1"), String(pid), String(needle)],
+      { encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 128 * 1024 * 1024 },
     ).trim()
     return out ? Buffer.from(out, "base64").toString("utf8") : ""
   } finally {
@@ -456,23 +511,24 @@ export function parsePerchAuthText(text) {
  * 路径 B：从 Perch 客户端 / CLI 读取登录态（内存 + 配置文件）。
  * @param {(secret:string, authMode:string)=>Promise<{ok:boolean,status:number,error?:string}>} verify
  */
-export async function importFromPerchApp(verify) {
+export async function importFromPerchApp(verify, { signal } = {}) {
   if (process.platform !== "win32") throw new Error("「从 Perch 软件导入」目前只支持 Windows，请改用浏览器登录。")
 
   const attempts = []
 
-  // ① 进程内存
+  // ① 进程内存：每个 PID 只扫一次（0.1.0 是 3 个 needle × 每 PID 各起一次 PowerShell，
+  //    单次超时 180s，最坏要等十几分钟）。这里用最特异的 needle 一次扫完再在 JS 里找。
   for (const pid of findPerchPids()) {
-    for (const needle of ["chat.perchai.app", "cliServerAccessToken", "access_token"]) {
-      let text = ""
-      try {
-        text = scanProcessFor(pid, [needle])
-      } catch (err) {
-        attempts.push(`pid ${pid}: ${String(err?.message ?? err).slice(0, 100)}`)
-        continue
-      }
-      const found = parsePerchAuthText(text)
-      if (!found) continue
+    if (signal?.aborted) throw Object.assign(new Error("登录已取消"), { name: "AbortError" })
+    let text = ""
+    try {
+      text = scanProcessFor(pid, "chat.perchai.app")
+    } catch (err) {
+      attempts.push(`pid ${pid}: ${String(err?.message ?? err).slice(0, 100)}`)
+      continue
+    }
+    const found = parsePerchAuthText(text)
+    if (found) {
       const v = await verify(found.secret, found.authMode).catch((err) => ({ ok: false, status: 0, error: String(err?.message ?? err) }))
       if (v.ok) return { ...found, source: `进程 pid ${pid}` }
       attempts.push(`pid ${pid} (${found.hint}): ${v.status === 401 ? "凭据已过期" : v.error ?? `HTTP ${v.status}`}`)

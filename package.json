@@ -1,14 +1,22 @@
 {
   "name": "magpie-perchai",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Perch AI reverse-proxy provider plugin for magpie / OpenCode",
   "type": "module",
   "main": "./index.mjs",
+  "exports": "./index.mjs",
+  "engines": {
+    "node": ">=20"
+  },
   "files": [
     "index.mjs",
     "src",
+    "scripts/check.mjs",
     "README.md",
-    "LICENSE"
+    "CHANGELOG.md",
+    "KNOWN_ISSUES.md",
+    "LICENSE",
+    "registry-entry.json"
   ],
   "keywords": [
     "opencode",
@@ -23,13 +31,23 @@
     "url": "git+https://github.com/nircikt/magpie-perchai.git"
   },
   "scripts": {
-    "test": "node --test unit.test.mjs integration.test.mjs login.test.mjs browser-login.e2e.test.mjs"
+    "test": "node --test unit.test.mjs protocol.test.mjs integration.test.mjs login.test.mjs selfcheck.test.mjs",
+    "test:e2e": "node --test browser-login.e2e.test.mjs",
+    "check": "node scripts/check.mjs"
   },
   "magpie": {
     "name": "Perch AI",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PGRlZnM+PGxpbmVhckdyYWRpZW50IGlkPSJnIiB4MT0iMCIgeTE9IjAiIHgyPSIxIiB5Mj0iMSI+PHN0b3Agb2Zmc2V0PSIwIiBzdG9wLWNvbG9yPSIjZmZiMzVjIi8+PHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjZmY3YTQ1Ii8+PC9saW5lYXJHcmFkaWVudD48L2RlZnM+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTYiIGZpbGw9IiMxZjFhMTciLz48cGF0aCBkPSJNMTggNDZjMC0xMCA2LTE4IDE1LTE4IDYgMCAxMCA0IDEwIDkgMCA1LTQgOC04IDhoLTV2NmEzIDMgMCAwIDEtNiAwdi01eiIgZmlsbD0idXJsKCNnKSIvPjxjaXJjbGUgY3g9IjQyIiBjeT0iMjEiIHI9IjMiIGZpbGw9IiNmZmQ3YTgiLz48cGF0aCBkPSJNMTIgNDhoMjAiIHN0cm9rZT0iI2ZmYjM1YyIgc3Ryb2tlLXdpZHRoPSIzIiBzdHJva2UtbGluZWNhcD0icm91bmQiLz48L3N2Zz4=",
     "summary": {
       "en": "Use your Perch AI web session or CLI token through magpie.",
       "zh": "用 Perch AI 网页登录态或 CLI token 在 magpie 里调用模型。"
+    },
+    "providers": {
+      "perchai": {
+        "id": "perchai",
+        "name": "Perch AI",
+        "website": "https://chat.perchai.app"
+      }
     },
     "maxConcurrency": 4
   }

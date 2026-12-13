@@ -67,7 +67,10 @@ test("end-to-end plugin hooks against a local Perch-like gateway", async () => {
 
     const usage = await hooks.auth.usage(async () => login)
     assert.equal(usage.plan, "Pro")
-    assert.equal(usage.windows[0].used, 100)
+    // 0.1 USD / 1 USD 上限 = 10%（宿主把 used 当百分比；写绝对值会被当 100% 已用尽）
+    assert.equal(usage.windows[0].used, 10)
+    assert.equal(usage.windows[0].limit, 1)
+    assert.equal(usage.windows[0].unit, "USD")
   } finally {
     await new Promise((resolve) => server.close(resolve))
   }
