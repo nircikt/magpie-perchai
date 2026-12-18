@@ -2,6 +2,36 @@
 
 > 每条都带实测证据与复发检测命令。审计基线：0.1.0 `9a3b6db`（2026-12-13 全量自检）。
 
+## 0.2.1 全量优化记录（2026-12-18）
+
+### 已修复
+- `loader.fetch` 最外层兜底：上游 RST / 读响应体异常不再冒到宿主（`upstream_reset` → 502，取消 → 499）。
+- 非流式成功 JSON 限额从 64 KiB 提到 32 MiB，长回答不再被截断成 502；错误体仍限 64 KiB。
+- SSE 增加正文形状兜底：`text/plain` / `application/json` 里带 `data:` 首行也按 SSE 解析。
+- SSE 的 `event:` 名参与类型归一，`event: answer_delta` 不再丢事件。
+- `stream` 缺省按 OpenAI 语义处理为非流式。
+- reasoning-only 非流式 JSON 不再误判空答案；流式 JSON 出口补 reasoning 帧。
+- `usage` 只有 total 时不补 0 的 prompt/completion；只有单项时不凭空补 total。
+- 工具参数兼容累计前缀与 OpenAI 风格增量，避免截断。
+- 动态目录优先：静态表已知模型也跟随动态 `optionId` / 额度 / 能力位，不再用可能漂移的静态值。
+- `dynamicEntry` 的 `api.url` 跟随 `baseUrl`，镜像地址不再写死官方地址。
+- 额度窗口支持 `*Pt` 单位与 `usedPct` 直接百分比，缺侧省略、不填 0。
+- 目录读取限 4 MiB；显示名冲突回退唯一 optionId。
+- 账号/目录缓存按实例隔离，缓存键含 authMode + SHA-256；单飞 job 只清理自己，force 不删新任务。
+- optionId 漂移贯通请求层：动态目录覆盖表让 `resolveModel`/`upstreamBody` 直接发新 id。
+- 额度统一 clamp 0–100、窗口按完整度择优、删除 USD→PT 猜测换算、秒级 reset 转毫秒。
+- 目录只用显式 key、异常小 context 不覆盖、reasoning 默认 false、free 以白名单为准。
+- 未分类 403 的上游 detail 过账号死亡词清洗，避免宿主误杀。
+- Perch 软件内存导入修正 x64 `RegionSize` 结构，并加总量/结果预算。
+- 默认 `maxConcurrency` 降为 1（可显式调大）。
+- 新增 `scripts/verify-release.mjs` 与 `.github/workflows/plugin-check.yml`（DPAPI 用例非 Windows 跳过）。
+
+### 待实测（无账号，本轮未改）
+- **`stream_restart` / `continuation_seam` 的真实语义**：当前按“控制帧、正文不重发”处理。若上游重发已输出正文，可能重复；需要真实 SSE 抓包后决定去重或重置。
+- **工具调用闭环**：上游有 `tool_call_delta`，但尚未用真实账号跑通 `assistant tool_calls → role:tool → 最终回答`；`toolcall` 只是宿主透传资格，不代表工具协议闭环已验证。
+- **`auto`（Roost）的 `toolcall` 位**：当前声明为 false，需用 `auto` 做带工具实测后再定。
+- **`limit.context` / `reasoning` 逐模型实测**：仍来自 bundle 推断，未逐模型最小 chat 实测。
+
 ## BUG #1 额度 `used` 单位错误（USD 绝对额当百分比上报）— 已修 0.2.0
 
 ### 现象

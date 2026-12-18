@@ -75,7 +75,7 @@ test("parsePerchAuthText: bearer / json token / cookie header", () => {
   assert.equal(parsePerchAuthText("nothing useful here"), null)
 })
 
-test("DPAPI roundtrip through the ASCII ps1 path", () => {
+test("DPAPI roundtrip through the ASCII ps1 path", { skip: process.platform !== "win32" }, () => {
   const secret = "perchai-dpapi-test-payload"
   // 用 PS 在本用户上下文里 Protect 一段数据，再走插件的 Unprotect 路径
   const dir = mkdtempSync(join(tmpdir(), "perchai-dpapi-test-"))

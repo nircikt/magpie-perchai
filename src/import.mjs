@@ -374,7 +374,7 @@ public class PerchMemScan
         public IntPtr AllocationBase;
         public uint AllocationProtect;
         public uint Pad1;
-        public uint RegionSize;
+        public UIntPtr RegionSize;
         public uint State;
         public uint Protect;
         public uint Type;
@@ -403,22 +403,34 @@ public class PerchMemScan
         long addr = 0;
         MBI mbi = new MBI();
         const long MAX_REGION = 64L * 1024 * 1024;
+        const long MAX_TOTAL = 256L * 1024 * 1024;
+        const int WINDOW = 65536;
+        long totalRead = 0;
 
         while (VirtualQueryEx(h, new IntPtr(addr), ref mbi, Marshal.SizeOf(typeof(MBI))) != 0)
         {
-            long size = (long)mbi.RegionSize;
+            long size = (long)mbi.RegionSize.ToUInt64();
             if (mbi.State == 0x1000 && size > 0 && size < MAX_REGION && Readable(mbi.Protect))
             {
                 byte[] buf = new byte[size];
                 IntPtr read;
                 if (ReadProcessMemory(h, new IntPtr(addr), buf, (int)size, out read))
                 {
+                    totalRead += (int)size;
                     string s = Encoding.UTF8.GetString(buf, 0, (int)read);
-                    if (s.IndexOf(needle, StringComparison.Ordinal) >= 0) sb.Append(s);
+                    int idx = s.IndexOf(needle, StringComparison.Ordinal);
+                    if (idx >= 0)
+                    {
+                        int start = Math.Max(0, idx - 4096);
+                        int len = Math.Min(WINDOW, s.Length - start);
+                        if (len > 0) sb.Append(s.Substring(start, len));
+                        if (sb.Length > 4 * 1024 * 1024) break;
+                    }
                 }
             }
             addr += size;
             if (addr > 0x7FFFFFFFFFFFL) break;
+            if (totalRead >= MAX_TOTAL) break;
         }
         CloseHandle(h);
         return sb.ToString();
@@ -443,7 +455,7 @@ function scanProcessFor(pid, needle) {
     const out = execFileSync(
       "powershell",
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", join(dir, "run.ps1"), String(pid), String(needle)],
-      { encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 128 * 1024 * 1024 },
+      { encoding: "utf8", windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024 },
     ).trim()
     return out ? Buffer.from(out, "base64").toString("utf8") : ""
   } finally {

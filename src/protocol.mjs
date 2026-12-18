@@ -46,6 +46,20 @@ export function parseEventBlock(block) {
 }
 
 /**
+ * content-type 不可信时按正文首行判 SSE（skill AG3）：
+ * 上游把事件流标成 text/plain / application/json 时仍要走 SSE 解析。
+ */
+export function looksLikeSseText(text) {
+  const s = String(text ?? "").replace(/^\uFEFF/, "")
+  for (const line of s.split(/\r\n|\r|\n/).slice(0, 24)) {
+    const t = line.trim()
+    if (!t) continue
+    return /^(?:data|event|id|retry):/.test(t) || t.startsWith(":")
+  }
+  return false
+}
+
+/**
  * Response.body → 事件对象异步生成器。
  * @param {Response} res
  * @param {{idleMs?:number, signal?:AbortSignal|null}} [opt]
@@ -114,20 +128,28 @@ export async function* readSse(res, { idleMs = DEFAULT_IDLE_MS, signal = null } 
         const block = norm.slice(0, cut)
         raw = norm.slice(cut + 2)
         const ev = parseEventBlock(block)
-        if (ev.data !== undefined) yield ev.data
+        if (ev.data !== undefined) yield withEventName(ev)
       }
     }
     // EOF 冲刷未终止尾块（上游省略结尾空行是常见实现差异）
     const tail = raw.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim()
     if (tail) {
       const ev = parseEventBlock(/^(data|event|:)/.test(tail) ? tail : `data: ${tail}`)
-      if (ev.data !== undefined) yield ev.data
+      if (ev.data !== undefined) yield withEventName(ev)
     }
   } finally {
     if (signal) signal.removeEventListener?.("abort", onAbort)
     try { await reader.cancel() } catch {}
     try { reader.releaseLock?.() } catch {}
   }
+}
+
+/** SSE 的 event: 名也是类型来源；payload 自己没 type 时补上，绝不丢事件 */
+function withEventName(ev) {
+  const name = String(ev.event ?? "").trim()
+  if (!name || name === "message") return ev.data
+  if (ev.data && typeof ev.data === "object" && !ev.data.type) return { ...ev.data, type: name }
+  return ev.data
 }
 
 const TERMINAL_TYPES = new Set(["done", "end", "message_end", "model_call_failed"])
@@ -177,18 +199,41 @@ export function normalizeUsage(raw) {
   const completion = pick("completion_tokens", "output_tokens", "completionTokens", "outputTokens")
   const total = pick("total_tokens", "totalTokens")
   if (prompt === null && completion === null && total === null) return undefined
-  const prompt_tokens = Math.max(0, prompt ?? 0)
-  const completion_tokens = Math.max(0, completion ?? 0)
-  const out = {
-    prompt_tokens,
-    completion_tokens,
-    total_tokens: Math.max(0, total ?? prompt_tokens + completion_tokens),
-  }
+  // 缺失侧省略，不编造 0（skill O4/AF2）：只有 total 时只报 total。
+  const out = {}
+  if (prompt !== null) out.prompt_tokens = Math.max(0, prompt)
+  if (completion !== null) out.completion_tokens = Math.max(0, completion)
+  if (total !== null) out.total_tokens = Math.max(0, total)
+  else if (prompt !== null && completion !== null) out.total_tokens = Math.max(0, prompt + completion)
+  if (!Object.keys(out).length) return undefined
   const cached = pick("cached_tokens", "cachedTokens") ?? pick2(raw, "prompt_tokens_details", "details", "cached_tokens")
   if (cached !== null && cached !== undefined) out.prompt_tokens_details = { cached_tokens: Math.max(0, cached) }
   const reasoningTokens = pick2(raw, "completion_tokens_details", "details", "reasoning_tokens")
   if (reasoningTokens !== null && reasoningTokens !== undefined) out.completion_tokens_details = { reasoning_tokens: Math.max(0, reasoningTokens) }
   return out
+}
+
+/** 思考内容可能出现在 reasoning_content / reasoning / reasoning_details 数组里 */
+export function reasoningTextOf(message) {
+  if (!message || typeof message !== "object") return ""
+  for (const key of ["reasoning_content", "reasoning", "reasoningContent"]) {
+    const v = message[key]
+    if (typeof v === "string" && v) return v
+  }
+  const details = message.reasoning_details
+  if (Array.isArray(details)) {
+    const parts = []
+    for (const d of details) {
+      if (typeof d === "string" && d) parts.push(d)
+      else if (d && typeof d === "object") {
+        for (const key of ["text", "content", "summary"]) {
+          if (typeof d[key] === "string" && d[key]) { parts.push(d[key]); break }
+        }
+      }
+    }
+    return parts.join("")
+  }
+  return ""
 }
 
 function pick2(obj, nested, altNested, key) {
@@ -246,6 +291,7 @@ export function createTranslator({ streaming, model, enqueue = () => {}, now = D
           : typeof tc.toolName === "string" ? tc.toolName : ""
       const rawArgs = typeof tc.rawArgumentsText === "string" ? tc.rawArgumentsText
         : typeof tc.arguments === "string" ? tc.arguments
+          : typeof tc.function?.arguments === "string" ? tc.function.arguments
           : typeof tc.input === "string" ? tc.input
             : tc.arguments !== undefined && tc.arguments !== null ? safeJson(tc.arguments) : ""
       const idOf = typeof tc.id === "string" && tc.id ? tc.id : `call_${tools.size + 1}`
@@ -264,7 +310,17 @@ export function createTranslator({ streaming, model, enqueue = () => {}, now = D
         rec.name = name
         rec.nameSent = true
       }
-      if (rawArgs && rawArgs.startsWith(rec.text)) {
+      const openAiDelta = typeof tc.function?.arguments === "string"
+      if (rawArgs && (tc.delta === true || typeof tc.delta === "string" || typeof tc.deltaText === "string" || openAiDelta)) {
+        // 明确的增量帧：直接追加，不套累计前缀判断
+        const piece = typeof tc.delta === "string" ? tc.delta
+          : typeof tc.deltaText === "string" ? tc.deltaText : rawArgs
+        if (piece) {
+          delta.function ??= {}
+          delta.function.arguments = piece
+          rec.text += piece
+        }
+      } else if (rawArgs && rawArgs.startsWith(rec.text)) {
         if (rawArgs.length > rec.text.length) {
           delta.function ??= {}
           delta.function.arguments = rawArgs.slice(rec.text.length)
@@ -389,8 +445,9 @@ export function completionFromJson(json, model) {
     const first = choices[0] ?? {}
     const message = first.message && typeof first.message === "object" ? first.message : null
     const content = message ? message.content : (typeof first.text === "string" ? first.text : null)
+    const reasoning = reasoningTextOf(message)
     return {
-      errorEnvelope: message && (message.content || message.tool_calls) ? null : errorish ? json : null,
+      errorEnvelope: message && (message.content || reasoning || message.tool_calls) ? null : errorish ? json : null,
       completion: {
         id: typeof json.id === "string" && json.id ? json.id : `chatcmpl-perch-${Math.random().toString(36).slice(2, 10)}`,
         object: "chat.completion",
@@ -401,7 +458,7 @@ export function completionFromJson(json, model) {
           message: {
             role: "assistant",
             content: content ?? null,
-            ...(message?.reasoning_content ? { reasoning_content: message.reasoning_content } : {}),
+            ...(reasoning ? { reasoning_content: reasoning } : {}),
             ...(Array.isArray(message?.tool_calls) ? { tool_calls: message.tool_calls } : {}),
           },
           finish_reason: typeof first.finish_reason === "string" && first.finish_reason ? first.finish_reason

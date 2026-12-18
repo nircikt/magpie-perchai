@@ -4,10 +4,11 @@ import assert from "node:assert/strict"
 import { _internal as P } from "./index.mjs"
 import { cleanSecret, authHeaders } from "./src/http.mjs"
 import { createTranslator } from "./src/protocol.mjs"
-import { MODEL_SPECS, dynamicModels, resolveModel, staticModels } from "./src/models.mjs"
-import { classifyUpstreamError, retryAfterOf, stripHtml } from "./src/errors.mjs"
+import { MODEL_SPECS, dynamicModels, dynamicEntry, resolveModel, resetModelOverrides, staticModels } from "./src/models.mjs"
+import { classifyUpstreamError, retryAfterOf, scrubModelDetail, stripHtml } from "./src/errors.mjs"
+import { createCatalog, parseCatalogPayload } from "./src/catalog.mjs"
 
-const { upstreamBody, callModel, buildUsage, percentOf } = P
+const { upstreamBody, callModel, buildUsage, percentOf, resetUsageCache } = P
 
 function sseResponse(events, { crlf = false } = {}) {
   const body = events.map((e) => `data: ${JSON.stringify(e)}${crlf ? "\r\n" : "\n"}`).join(crlf ? "\r\n\r\n" : "\n\n") + (crlf ? "\r\n\r\n" : "\n\n")
@@ -261,4 +262,98 @@ test("额度：上限来自 options 时按百分比计算", () => {
   const usage = buildUsage({ usageMeter: { monthlyManualPt: 37500 } }, { manualMonthlyPt: 75000 })
   assert.equal(usage.windows[0].used, 50)
   assert.equal(usage.windows[0].limit, 75000)
+})
+
+test("额度：PT 单位与直接百分比也要正确上报", () => {
+  const pt = buildUsage({
+    usageMeter: {
+      roostRolling: { enabled: true, window5hPt: 900, window5hCapPt: 1000, window5hNextFreedAt: "2026-12-05T18:00:00Z" },
+    },
+  }, {})
+  assert.equal(pt.windows[0].used, 90)
+  assert.equal(pt.windows[0].unit, "PT")
+
+  const direct = buildUsage({
+    usageMeter: { roostRolling: { enabled: true, window7dUsedPct: 42.5 } },
+  }, {})
+  assert.equal(direct.windows[0].used, 42.5)
+  assert.equal(direct.windows[0].unit, "USD")
+})
+
+test("模型：dynamicEntry 的 api.url 跟随配置的 baseUrl", () => {
+  const entry = dynamicEntry({ key: "a", optionId: "o", name: "A", baseUrl: "https://mirror.example/" })
+  assert.equal(entry.api.url, "https://mirror.example/v1")
+  const defaultEntry = dynamicEntry({ key: "a", optionId: "o", name: "A" })
+  assert.equal(defaultEntry.api.url, "https://chat.perchai.app/v1")
+})
+
+test("目录：静态 ⊆ 动态，动态 optionId 漂移必须覆盖静态", () => {
+  const catalog = createCatalog({ fetchImpl: async () => new Response("{}", { status: 500 }), baseUrlOf: () => "https://chat.perchai.app", headersOf: () => {} })
+  const staticMap = staticModels()
+  const live = { "kimi-k2.5": { key: "kimi-k2.5", optionId: "bedrock-new-id", name: "Kimi K2.5", context: 128000, output: 8192, tools: true, free: true, reasoning: true } }
+  const merged = catalog.merge(staticMap, live, { baseUrl: "https://chat.perchai.app" })
+  assert.equal(merged["kimi-k2.5"].api.id, "bedrock-new-id")
+  assert.equal(merged["kimi-k2.5"].limit.context, 128000)
+  // 漂移必须贯通到请求层：展示 key 也要解析到新 optionId
+  assert.equal(resolveModel("kimi-k2.5").optionId, "bedrock-new-id")
+  const payload = upstreamBody({ model: "kimi-k2.5", messages: [{ role: "user", content: "hi" }] }, {})
+  assert.equal(payload.manualModelOptionId, "bedrock-new-id")
+  assert.equal(payload.request.model, "bedrock-new-id")
+  resetModelOverrides()
+  assert.equal(resolveModel("kimi-k2.5").optionId, "bedrock-mantle-moonshotai-kimi-k2-5")
+})
+
+test("目录：显示名冲突时不覆盖，回退唯一 optionId", () => {
+  void createCatalog({ fetchImpl: async () => new Response("{}", { status: 500 }), baseUrlOf: () => "https://chat.perchai.app", headersOf: () => {} })
+  const list = [
+    { key: "dup", optionId: "opt-a", name: "dup" },
+    { key: "dup", optionId: "opt-b", name: "dup" },
+  ]
+  // parseCatalogPayload 是内部纯函数，直接调用做冲突用例
+  const out = parseCatalogPayload({ models: list })
+  assert.equal(Object.keys(out.models).length, 2)
+  assert.ok(out.models["opt-a"] || out.models["dup"])
+  assert.ok(out.models["opt-b"])
+})
+
+test("模型级错误文案不得带账号死亡词", () => {
+  const detail = "your invalid token expired and unauthorized"
+  const out = scrubModelDetail(detail)
+  assert.doesNotMatch(out, /invalid token|expired|unauthorized/i)
+  const classified = classifyUpstreamError({ status: 403, raw: JSON.stringify({ errorCode: "weird", error: "token expired" }), modelId: "x" })
+  assert.doesNotMatch(classified.message, /invalid|expired|unauthorized|token/i)
+})
+
+test("账号缓存：resetUsageCache 清空，且默认 maxConcurrency 为 1", async () => {
+  const { PerchAIAuthPlugin } = await import("./index.mjs")
+  resetUsageCache()
+  const hooks = await PerchAIAuthPlugin({}, { fetch: async () => new Response("{}", { status: 500 }) })
+  assert.equal(hooks.auth.maxConcurrency, 1)
+  resetUsageCache()
+})
+
+test("额度：超额统一 clamp 到 100；秒级 reset 转毫秒", () => {
+  assert.equal(percentOf(1.5, 1), 100)
+  const usage = buildUsage({
+    usageMeter: { roostRolling: { enabled: true, window5hUsd: 2, window5hCapUsd: 1, window5hNextFreedAt: 1765000000 } },
+  }, {})
+  assert.equal(usage.windows[0].used, 100)
+  assert.equal(usage.windows[0].resetsAt, 1765000000 * 1000)
+})
+
+test("额度：USD 残留 cap 不盖掉完整 PT 用量", () => {
+  const usage = buildUsage({
+    usageMeter: { roostRolling: { enabled: true, window5hCapUsd: 1, window5hPt: 900, window5hCapPt: 1000 } },
+  }, {})
+  assert.equal(usage.windows[0].used, 90)
+  assert.equal(usage.windows[0].unit, "PT")
+})
+
+test("目录：异常小的 context 不覆盖静态值；reasoning 未声明不默认开", () => {
+  const catalog = createCatalog({ fetchImpl: async () => new Response("{}", { status: 500 }), baseUrlOf: () => "https://chat.perchai.app", headersOf: () => {} })
+  const live = { "kimi-k2.5": { key: "kimi-k2.5", optionId: "bedrock-mantle-moonshotai-kimi-k2-5", context: 100, output: 50 } }
+  const merged = catalog.merge(staticModels(), live)
+  assert.equal(merged["kimi-k2.5"].limit.context, 200000)
+  assert.equal(merged["kimi-k2.5"].capabilities.reasoning, false)
+  resetModelOverrides()
 })

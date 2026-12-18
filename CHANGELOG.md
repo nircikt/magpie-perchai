@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.2.1 — 2026-12-18
+
+全量架构与协议优化（跳过需要真实账号抓包的两项：`stream_restart` 真实语义、工具调用闭环；已在 `KNOWN_ISSUES.md` 登记为待实测）。
+
+### 协议与传输
+- **`loader.fetch` 最外层兜底**：上游 RST / 读响应体异常是 Promise 拒绝，不再冒到宿主；AbortError→499，连接重置→502 `upstream_reset`（skill AU1/AU2）。
+- **非流式 JSON 不再被 64 KiB 截断**：成功正文限额提升到 32 MiB，错误体仍限 64 KiB；长回答不再误报 502。
+- **SSE 按正文形状分路**：上游把事件流标成 `text/plain` / `application/json` 时，按首行 `data:` / `event:` / `:` 再判一次，不再丢整条流（skill AG3）。
+- **SSE `event:` 名参与类型归一**：`event: answer_delta` + `data: {"text":...}` 不再被当无类型事件，空答案闸不再误伤。
+- **stream 缺省语义修正**：`stream` 缺省按 OpenAI 语义处理为非流式，不再把缺省请求误给 SSE。
+- **reasoning 是真实产出**：非流式 JSON 只有 `reasoning_content` / `reasoning` / `reasoning_details` 时不再判空答案；流式 JSON 出口也补发 reasoning 帧（skill AG8/BA2）。
+- **usage 不编造 0**：只有 `total_tokens` 时不补 0 的 prompt/completion；只有单项时不凭空补 total（skill O4/AF2）。
+- **工具增量参数**：同时兼容累计前缀与 OpenAI 风格 `function.arguments` / `delta` 增量，不再因形状差异截断参数。
+
+### 模型、目录与额度
+- **动态目录优先**：静态表已知模型也采纳动态目录的 `optionId` / `context` / `output` / `tools` / `free`，上游 id 漂移不再导致 404（skill AT1）。
+- **`dynamicEntry` 跟随 `baseUrl`**：镜像/自建地址下 `provider.models` 的 `api.url` 不再写死官方地址。
+- **额度支持 PT 与直接百分比**：滚动窗口同时读 `*Usd` / `*Pt` 与 `usedPct` 字段，单位跟字段走，缺侧省略、绝不填 0。
+- **目录读取有界、键去冲突**：目录响应限 4 MiB；显示名重复时回退唯一 optionId，避免覆盖。
+- **默认并发降为 1**：按 skill §4 的实测基线，避免多并发触发上游重置；用户可用 `maxConcurrency` 显式调大。
+
+### 架构与交付
+- **缓存按实例隔离 + 键加鉴权模式**：账号/目录缓存不再跨注入 fetch/headers 串号；键含 authMode + SHA-256；单飞 job 只清理自己，force 刷新不再删掉新任务；`resetUsageCache()`/`catalog.reset()` 可清理（skill V5/V6）。
+- **optionId 漂移贯通请求层**：动态目录学到的新 optionId 注册为运行时覆盖表，`resolveModel`/`upstreamBody` 直接发送新 id，不再只改展示层。
+- **额度口径统一**：`percentOf` 与直接百分比都 clamp 0–100；窗口按完整度择优（PT 成对用量不被 USD 残留 cap 盖掉）；删除 1 USD=1000 PT 的猜测换算；秒级 reset 时间戳转毫秒。
+- **目录条目防串名**：只有上游显式 `key` 才作展示键，显示名只进 `name`；异常小的 context（<1024）不覆盖静态值；`reasoning` 未声明默认 false；`supportsFree` 不再当免费档判据，已知模型 free 以人工白名单为准。
+- **模型级错误文案清洗**：未分类 403 的上游 detail 会洗掉 `invalid token` / `expired` / `unauthorized` 等账号死亡词，避免宿主误杀账号。
+- **Perch 软件内存导入加固**：修正 x64 `MEMORY_BASIC_INFORMATION.RegionSize` 结构；扫描加 256 MiB 总量预算与 4 MiB 结果上限，按命中窗口截取，不再整段内存拼接。
+- **新增发布门与 CI**：`scripts/verify-release.mjs` 校验干净树 / tag / 版本 / GitHub Release / 装机版本与 provider 开关；`.github/workflows/plugin-check.yml` 跑 Node 22 测试、自检门、离线发布门和编码扫描（Windows 专属 DPAPI 用例按平台跳过）。
+
+## 0.2.0 — 2026-12-13
 ## 0.2.0 — 2026-12-13
 
 全量自检修复（审计基线 0.1.0 `9a3b6db`，报告见工作区 `perchai-audit/AUDIT.md`）。

@@ -98,6 +98,15 @@ function clampSecs(v) {
   return Math.max(1, Math.min(3600, Math.round(n)))
 }
 
+/**
+ * 模型级错误文案不能带宿主会当「账号死亡」的词。
+ * 上游 detail 可能恰好含 invalid token / expired / unauthorized，必须洗掉。
+ */
+const MODEL_BAN_WORDS = /(invalid\s*(?:api\s*)?key|invalid\s*token|access\s+denied|expired|unauthori[sz]ed|invalid[_-]?token|api[_-]?key|\btoken\b|重新登录|登录已过期)/gi
+export function scrubModelDetail(text, cap = 300) {
+  return stripHtml(text, cap).replace(MODEL_BAN_WORDS, "上游拒绝")
+}
+
 /** HTML / 超长 / 疑似凭据一律不进错误体与日志 */
 export function stripHtml(text, cap = 300) {
   let s = String(text ?? "")
@@ -171,9 +180,10 @@ export function classifyUpstreamError({ status, raw, retryAfterHeader = null, mo
   }
   if (status === 403) {
     // 语义未定的 403：短 rest，不要长时间搁置账号
+    const safe = scrubModelDetail(detail)
     return { ...base, status: 429, signIn: "kept", type: "upstream_forbidden", modelLevel: true, modelId,
       retryAfter: retryAfterOf({ header: retryAfterHeader, data, limit, fallback: 5 }),
-      message: `Perch AI 暂时不接受该模型的请求（403${c ? ` ${c}` : ""}）：${detail || "模型权限或参数不匹配"}` }
+      message: `Perch AI 暂时不接受该模型的请求（403${c ? ` ${c}` : ""}）：${safe || "模型权限或参数不匹配"}` }
   }
   if (status === 402) {
     return { ...base, status: 429, signIn: "kept", type: "insufficient_credits",
@@ -225,6 +235,11 @@ export function localErrorClassification(err) {
   if (code === "SSE_OVERFLOW") {
     return { status: 502, signIn: "kept", type: "upstream_protocol", message: "Perch AI 流式响应超出解析上限（可能被中间层改写）。" }
   }
+  // 连接已建立、读取中途被重置：不是「连不上」的 503，而是已发出的请求被上游掐断
+  if (/ECONNRESET|ECONNABORTED|EPIPE|socket reset|connection reset/i.test(`${name} ${code} ${msg}`)) {
+    return { status: 502, signIn: "kept", type: "upstream_reset", retryAfter: 5,
+      message: "Perch AI 连接在读取响应时被重置，请重试。" }
+  }
   return { status: 503, signIn: "kept", type: "network_error", retryAfter: 5,
     message: `连不上 Perch AI：${stripHtml(msg) || "网络或代理异常"}` }
 }
@@ -252,5 +267,5 @@ export function errorResponse(spec, headers = {}) {
 export const _internal = {
   AUTH_CODES, MODEL_CODES, CREDIT_CODES, RATE_CODES, RISK_CODES,
   isAuthCode, isModelCode, isCreditCode, isRateCode, isRiskCode,
-  sniffUpstream, retryAfterOf, stripHtml, classifyUpstreamError, localErrorClassification, errorBody, errorResponse,
+  sniffUpstream, retryAfterOf, stripHtml, scrubModelDetail, classifyUpstreamError, localErrorClassification, errorBody, errorResponse,
 }

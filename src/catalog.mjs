@@ -10,13 +10,15 @@
 //   · 共享 promise 不挂首个调用方的 signal；搭车方取消只影响自己，不毒化全员
 
 import { createHash } from "node:crypto"
-import { CATALOG_PATH, dynamicEntry, PROVIDER, specFor } from "./models.mjs"
+import { readBounded } from "./http.mjs"
+import { CATALOG_PATH, dynamicEntry, PROVIDER, registerModelOverride, specFor, specForOption } from "./models.mjs"
 
 const TTL_OK = 10 * 60_000
 const TTL_FAIL = 30_000
 
 export function identityOf(auth, base) {
-  const raw = `${PROVIDER}|${base}|${String(auth?.key ?? auth?.access ?? "")}`
+  const mode = auth?.metadata?.authMode === "cookie" ? "cookie" : "bearer"
+  const raw = `${PROVIDER}|${base}|${mode}|${String(auth?.key ?? auth?.access ?? "")}`
   return createHash("sha256").update(raw).digest("hex").slice(0, 24)
 }
 
@@ -61,11 +63,14 @@ export function normalizeCatalogEntry(raw) {
     resolvedOption = [inner.modelId, inner.id, inner.slug].map(asString).find(looksLikeOptionId) ?? ""
   }
   if (!resolvedOption) return null
-  const key = displayKey && !/\s/.test(displayKey) ? displayKey : resolvedOption
+  // 只有上游显式给了无空格 key 才用它；显示名只进 name，避免与静态 key 撞名套错能力
+  const explicitKey = asString(inner.key)
+  const key = explicitKey && !/\s/.test(explicitKey) ? explicitKey : resolvedOption
   const context = asNumber(inner.context, inner.contextWindow, inner.maxContext, inner.contextLength, inner.limit?.context, inner.limits?.context)
   const output = asNumber(inner.maxOutput, inner.maxOutputTokens, inner.outputTokens, inner.limit?.output, inner.limits?.output)
   const tier = asString(inner.tier, inner.plan, inner.planCode, inner.requiresTier).toLowerCase()
-  const free = asBool(inner.free, inner.isFree, inner.starter, inner.supportsFree)
+  // supportsFree 可能是「可免费试用」，不是免费档判据，只认明确字段
+  const free = asBool(inner.free, inner.isFree, inner.starter)
     ?? (tier === "free" || tier === "starter" ? true : undefined)
   const tools = asBool(inner.supportsTools, inner.toolcall, inner.tool_call, inner.toolCall, inner.capabilities?.toolcall, inner.capabilities?.tools)
     ?? (Array.isArray(inner.capabilities) ? inner.capabilities.includes("tools") : undefined)
@@ -92,16 +97,25 @@ export function parseCatalogPayload(json) {
   if (!list.length && Array.isArray(json)) list = json
   if (!list.length) return null
   const models = {}
+  let skipped = 0
   for (const item of list) {
     const entry = normalizeCatalogEntry(item)
-    if (!entry) continue
-    models[entry.key] = entry
+    if (!entry) { skipped += 1; continue }
+    // 显示名可能重复；冲突时退回唯一的上游 optionId，再冲突才加后缀
+    let key = entry.key
+    if (models[key]) key = entry.optionId
+    if (models[key]) {
+      let n = 2
+      while (models[`${key}-${n}`]) n += 1
+      key = `${key}-${n}`
+    }
+    models[key] = { ...entry, key }
   }
-  return Object.keys(models).length ? { models } : null
+  return Object.keys(models).length ? { models, skipped } : null
 }
 
 export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK, failTtlMs = TTL_FAIL, logger = () => {} }) {
-  /** key: 凭据身份 → {at, ok, models} */
+  // 缓存/单飞按实例隔离：不同注入 fetch / extraHeaders 的实例不能互相命中
   const cache = new Map()
   const inflight = new Map()
 
@@ -112,7 +126,7 @@ export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK,
       headers: { accept: "application/json", ...headersOf(auth) },
       signal: AbortSignal.timeout(20_000),
     })
-    const text = await res.text().catch(() => "")
+    const text = await readBounded(res, { limit: 4 * 1024 * 1024, idleMs: 15_000 }).catch(() => "")
     if (!res.ok) {
       const err = new Error(`Perch AI 模型目录 HTTP ${res.status}`)
       err.status = res.status
@@ -126,6 +140,7 @@ export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK,
       err.code = "CATALOG_SHAPE"
       throw err
     }
+    if (parsed.skipped > 0) logger(`[perchai] catalog: ${parsed.skipped} 条目因无法还原 optionId 被跳过`)
     return parsed.models
   }
 
@@ -152,7 +167,8 @@ export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK,
           logger(`[perchai] catalog unavailable: ${err?.message ?? err}`)
           return { models: null, live: false, fellBack: true, status: err?.status }
         } finally {
-          inflight.delete(id)
+          // 只清理自己的 job：force 期间新旧 job 并存，旧 job 不得删掉新 job
+          if (inflight.get(id) === job) inflight.delete(id)
         }
       })()
       inflight.set(id, job)
@@ -161,23 +177,33 @@ export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK,
     invalidate(auth) {
       cache.delete(identityOf(auth, baseUrlOf()))
     },
+    reset() {
+      cache.clear()
+      inflight.clear()
+    },
     /** 静态表 ∪ 动态目录：静态条目保留人工核对的 free 标记与名称，动态补齐/新增 */
-    merge(staticMap, liveModels) {
+    merge(staticMap, liveModels, { baseUrl = undefined } = {}) {
       if (!liveModels) return staticMap
+      const base = baseUrl ?? baseUrlOf()
       const out = { ...staticMap }
       for (const [key, entry] of Object.entries(liveModels)) {
-        const known = specFor(key)
+        const known = specFor(key) ?? specForOption(entry.optionId)
         if (known) {
           const [k, optionId, name, context, output, tools, free] = known
+          const liveOption = entry.optionId || optionId
+          if (liveOption !== optionId) registerModelOverride(k, liveOption, base)
           out[k] = dynamicEntry({
             key: k,
-            optionId,
+            // 动态目录是上游真值：optionId 漂移必须跟随，静态只做 fallback
+            optionId: liveOption,
             name,
-            context: entry.context ?? context,
-            output: entry.output ?? output,
+            context: boundedLimit(entry.context, context),
+            output: boundedLimit(entry.output, output),
             tools: entry.tools ?? tools,
+            // free 判据是订阅消耗，保留人工核对的白名单；未知条目才用动态声明
             free: free === true,
-            reasoning: entry.reasoning ?? true,
+            reasoning: entry.reasoning ?? false,
+            baseUrl,
           })
           continue
         }
@@ -185,17 +211,24 @@ export function createCatalog({ fetchImpl, baseUrlOf, headersOf, ttlMs = TTL_OK,
           key,
           optionId: entry.optionId,
           name: entry.name,
-          context: entry.context,
-          output: entry.output,
+          context: boundedLimit(entry.context, undefined),
+          output: boundedLimit(entry.output, undefined),
           tools: entry.tools === true,
           free: entry.free === true,
-          reasoning: entry.reasoning ?? true,
+          reasoning: entry.reasoning ?? false,
+          baseUrl,
         })
       }
       return out
     },
     _cacheSize: () => cache.size,
   }
+}
+
+/** 上游给异常小的窗口值（如 100）不覆盖静态/已知值，避免 agent 提前截断上下文 */
+function boundedLimit(value, fallback) {
+  if (!Number.isFinite(value) || value < 1024 || value > 10_000_000) return fallback
+  return value
 }
 
 export const _internal = { normalizeCatalogEntry, parseCatalogPayload, looksLikeOptionId }

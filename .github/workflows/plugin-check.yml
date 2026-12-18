@@ -1,0 +1,100 @@
+name: Plugin check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['22']
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f package.json ]; then
+            echo "package.json not found; dependency install skipped"
+            exit 0
+          fi
+          if [ -f package-lock.json ] || [ -f npm-shrinkwrap.json ]; then
+            npm ci
+          elif [ -f yarn.lock ]; then
+            corepack enable
+            yarn install --frozen-lockfile
+          elif [ -f pnpm-lock.yaml ]; then
+            corepack enable
+            pnpm install --frozen-lockfile
+          elif [ -f bun.lockb ] || [ -f bun.lock ]; then
+            npm install -g bun
+            bun install --frozen-lockfile
+          else
+            npm install --no-audit --no-fund
+          fi
+
+      - name: Run tests
+        shell: bash
+        run: node --test unit.test.mjs protocol.test.mjs integration.test.mjs login.test.mjs selfcheck.test.mjs
+
+      - name: Project check
+        shell: bash
+        run: node scripts/check.mjs
+
+      - name: Release gate (offline)
+        if: hashFiles('scripts/verify-release.mjs') != ''
+        shell: bash
+        run: node scripts/verify-release.mjs --offline .
+
+      - name: Encoding scan
+        shell: bash
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs')
+          const cp = require('node:child_process')
+          const files = cp.execFileSync('git', ['ls-files', '-z'], { encoding: 'utf8' })
+            .split('\0')
+            .filter(Boolean)
+          const problems = []
+          const replacement = String.fromCodePoint(0xFFFD)
+          const control = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/
+          for (const file of files) {
+            let stat
+            try { stat = fs.statSync(file) } catch { continue }
+            if (!stat.isFile()) continue
+            const buf = fs.readFileSync(file)
+            if (buf.includes(0)) continue
+            const lines = buf.toString('utf8').split(/\r?\n/)
+            lines.forEach((line, index) => {
+              if (line.includes(replacement)) {
+                problems.push(file + ':' + (index + 1) + ': U+FFFD')
+              }
+              const hit = line.match(control)
+              if (hit) {
+                const code = hit[0].codePointAt(0).toString(16).toUpperCase().padStart(4, '0')
+                problems.push(file + ':' + (index + 1) + ': U+' + code)
+              }
+            })
+          }
+          if (problems.length) {
+            console.error('Invalid characters:')
+            for (const problem of problems.slice(0, 200)) console.error(problem)
+            if (problems.length > 200) console.error('... and ' + (problems.length - 200) + ' more')
+            process.exit(1)
+          }
+          console.log('Encoding scan passed: ' + files.length + ' tracked files')
+          NODE

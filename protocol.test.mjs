@@ -4,7 +4,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { PerchAIAuthPlugin } from "./index.mjs"
-import { createTranslator, readSse } from "./src/protocol.mjs"
+import { createTranslator, looksLikeSseText, normalizeUsage, readSse } from "./src/protocol.mjs"
 
 const enc = (s) => new TextEncoder().encode(s)
 const streamOf = (chunks) => new ReadableStream({
@@ -268,4 +268,109 @@ test("翻译器 finish 幂等：重复 finish 不产生第二组 usage/[DONE]", 
   const first = frames.length
   tr.finish()
   assert.equal(frames.length, first)
+})
+
+test("SSE 的 event: 名是类型来源，不能丢事件", async () => {
+  const res = await run(body(), {
+    fetchImpl: async () => sse(
+      'event: answer_delta\ndata: {"text":"eventNamed"}\n\n' +
+      'event: done\ndata: {}\n\n',
+    ),
+  })
+  assert.equal(res.status, 200)
+  assert.match(await textOf(res), /"content":"eventNamed"/)
+})
+
+test("content-type 标成 text/plain 的 SSE 也要按正文形状解析", async () => {
+  const res = await run(body(), {
+    fetchImpl: async () => sse(
+      `data: ${JSON.stringify({ type: "answer_delta", text: "plain-stream" })}\n\n` +
+      `data: ${JSON.stringify({ type: "done", ok: true })}\n\n`,
+      { contentType: "text/plain; charset=utf-8" },
+    ),
+  })
+  assert.equal(res.status, 200)
+  assert.match(await textOf(res), /"content":"plain-stream"/)
+})
+
+test("只看正文首行也能识别 SSE 形状（looksLikeSseText）", () => {
+  assert.equal(looksLikeSseText('event: answer_delta\ndata: {"text":"a"}'), true)
+  assert.equal(looksLikeSseText(': keep-alive\n\ndata: x'), true)
+  assert.equal(looksLikeSseText('{"choices":[{"message":{"content":"a"}}]}'), false)
+  assert.equal(looksLikeSseText(""), false)
+})
+
+test("非流式 JSON 超长正文（>64KB）不能被截断成 502", async () => {
+  const content = "x".repeat(100_000)
+  const res = await run(body({ stream: false }), {
+    streaming: false,
+    fetchImpl: async () => sse(
+      JSON.stringify({ choices: [{ message: { role: "assistant", content }, finish_reason: "stop" }] }),
+      { contentType: "application/json" },
+    ),
+  })
+  assert.equal(res.status, 200)
+  const json = await res.json()
+  assert.equal(json.choices[0].message.content.length, 100_000)
+})
+
+test("非流式 JSON 只有 reasoning 也算产出，不是空回答", async () => {
+  const res = await run(body({ stream: false }), {
+    streaming: false,
+    fetchImpl: async () => sse(
+      JSON.stringify({ choices: [{ message: { role: "assistant", content: null, reasoning_content: "thinking" }, finish_reason: "stop" }] }),
+      { contentType: "application/json" },
+    ),
+  })
+  assert.equal(res.status, 200)
+  const json = await res.json()
+  assert.equal(json.choices[0].message.reasoning_content, "thinking")
+})
+
+test("usage 只有单个分项时不编造 0，也不凭空补 total", () => {
+  assert.deepEqual(normalizeUsage({ total_tokens: 100 }), { total_tokens: 100 })
+  assert.deepEqual(normalizeUsage({ prompt_tokens: 3 }), { prompt_tokens: 3 })
+  assert.deepEqual(normalizeUsage({ prompt_tokens: 3, completion_tokens: 4 }), {
+    prompt_tokens: 3, completion_tokens: 4, total_tokens: 7,
+  })
+})
+
+test("工具增量参数（function.arguments / delta）按增量追加，不截断", () => {
+  const frames = []
+  const tr = createTranslator({ streaming: true, model: "auto", enqueue: (t) => frames.push(t) })
+  tr.push({ type: "tool_call_delta", toolCalls: [{ id: "c1", name: "shell", function: { arguments: "{\"cmd\":" } }] })
+  tr.push({ type: "tool_call_delta", toolCalls: [{ id: "c1", function: { arguments: "\"ls\"}" } }] })
+  const out = JSON.parse(JSON.stringify(tr.result()))
+  assert.equal(out.choices[0].message.tool_calls[0].function.arguments, '{"cmd":"ls"}')
+})
+
+test("loader.fetch：读响应体中途 RST 必须兜成 502，不冒到宿主", async () => {
+  const broken = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(enc("{")); controller.error(new Error("socket reset")) },
+  }), { status: 200, headers: { "content-type": "application/json" } })
+  const hooks = await PerchAIAuthPlugin({}, { fetch: async () => broken })
+  const loader = await hooks.auth.loader(async () => ({ key: "k", metadata: { authMode: "bearer" } }))
+  const res = await loader.fetch("https://chat.perchai.app/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify(body({ stream: false })),
+  })
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("x-magpie-sign-in"), "kept")
+})
+
+test("loader.fetch：stream 缺省时按非流式返回 JSON，不误给 SSE", async () => {
+  const hooks = await PerchAIAuthPlugin({}, {
+    fetch: async () => sse(
+      JSON.stringify({ choices: [{ message: { role: "assistant", content: "no-stream" }, finish_reason: "stop" }] }),
+      { contentType: "application/json" },
+    ),
+  })
+  const loader = await hooks.auth.loader(async () => ({ key: "k", metadata: { authMode: "bearer" } }))
+  const res = await loader.fetch("https://chat.perchai.app/v1/chat/completions", {
+    method: "POST",
+    body: JSON.stringify(body()),
+  })
+  assert.equal(res.status, 200)
+  assert.equal(res.headers.get("content-type"), "application/json; charset=utf-8")
+  assert.equal((await res.json()).choices[0].message.content, "no-stream")
 })

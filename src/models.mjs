@@ -48,6 +48,20 @@ export const MODEL_SPECS = Object.freeze([
 const BY_KEY = new Map(MODEL_SPECS.map((s) => [s[0], s]))
 const BY_OPTION = new Map(MODEL_SPECS.map((s) => [s[1], s]))
 
+// 动态目录学到的 key→optionId 覆盖表：目录是真值，静态表只做 fallback。
+// 挂 globalThis（多插件实例共享），按 baseUrl 隔离；resetModelOverrides 供测试清理。
+const OVERRIDE_KEY = Symbol.for("magpie.perchai.modelOverrides.v1")
+const overrides = globalThis[OVERRIDE_KEY] ?? (globalThis[OVERRIDE_KEY] = new Map())
+
+export function registerModelOverride(key, optionId, baseUrl = DEFAULT_BASE) {
+  if (!key || !optionId) return
+  overrides.set(`${String(baseUrl).replace(/\/+$/, "")}|${key}`, optionId)
+}
+
+export function resetModelOverrides() {
+  overrides.clear()
+}
+
 export function stripProviderPrefix(raw) {
   const v = String(raw ?? "").trim()
   return v.startsWith(`${PROVIDER}/`) ? v.slice(PROVIDER.length + 1) : v
@@ -57,9 +71,15 @@ export function stripProviderPrefix(raw) {
  * 把宿主/用户传来的 model 归一成上游 optionId。
  * 接受：展示 key、上游 optionId、带 `perchai/` 前缀的 key、空值（→ auto）。
  */
-export function resolveModel(raw) {
+export function resolveModel(raw, baseUrl = DEFAULT_BASE) {
   const value = stripProviderPrefix(raw)
   if (!value || value === "auto") return { key: "auto", optionId: "auto", known: true, isAuto: true }
+  // 动态目录的覆盖优先：静态 optionId 可能已漂移
+  const live = overrides.get(`${String(baseUrl).replace(/\/+$/, "")}|${value}`)
+  if (live) {
+    const spec = BY_KEY.get(value)
+    return { key: spec ? spec[0] : value, optionId: live, known: true, isAuto: false }
+  }
   const byKey = BY_KEY.get(value)
   if (byKey) return { key: byKey[0], optionId: byKey[1], known: true, isAuto: byKey[1] === "auto" }
   const byOption = BY_OPTION.get(value)
@@ -93,7 +113,7 @@ export function staticModels() {
 }
 
 /** provider.models 单条 —— 上游 id 放 api.id，能力位读 capabilities 五类布尔 */
-export function dynamicEntry({ key, optionId, name, context, output, tools, free, reasoning = true }) {
+export function dynamicEntry({ key, optionId, name, context, output, tools, free, reasoning = false, baseUrl = DEFAULT_BASE }) {
   const caps = { ...TEXT_ONLY }
   const out = { ...TEXT_ONLY }
   const entry = {
@@ -109,16 +129,16 @@ export function dynamicEntry({ key, optionId, name, context, output, tools, free
       input: caps,
       output: out,
     },
-    api: { id: optionId, npm: SDK, url: `${DEFAULT_BASE}/v1` },
+    api: { id: optionId, npm: SDK, url: `${String(baseUrl).replace(/\/+$/, "")}/v1` },
   }
   if (!Object.keys(entry.limit).length) delete entry.limit
   return entry
 }
 
-export function dynamicModels() {
+export function dynamicModels({ baseUrl = DEFAULT_BASE } = {}) {
   const models = {}
   for (const [key, optionId, name, context, output, tools, free] of MODEL_SPECS) {
-    models[key] = dynamicEntry({ key, optionId, name, context, output, tools, free })
+    models[key] = dynamicEntry({ key, optionId, name, context, output, tools, free, baseUrl })
   }
   return models
 }
@@ -126,6 +146,11 @@ export function dynamicModels() {
 /** 静态表的兜底查询（动态目录没给出时用） */
 export function specFor(key) {
   return BY_KEY.get(stripProviderPrefix(key)) ?? null
+}
+
+/** 按上游 optionId 反查静态表（动态目录用 optionId 当键时保持同一个展示 key） */
+export function specForOption(optionId) {
+  return BY_OPTION.get(String(optionId ?? "").trim()) ?? null
 }
 
 export const _internal = { TEXT_ONLY, BY_KEY, BY_OPTION, limitOf }

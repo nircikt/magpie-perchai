@@ -1,6 +1,6 @@
 {
   "name": "magpie-perchai",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Perch AI reverse-proxy provider plugin for magpie / OpenCode",
   "type": "module",
   "main": "./index.mjs",
@@ -12,6 +12,7 @@
     "index.mjs",
     "src",
     "scripts/check.mjs",
+    "scripts/verify-release.mjs",
     "README.md",
     "CHANGELOG.md",
     "KNOWN_ISSUES.md",
@@ -33,7 +34,8 @@
   "scripts": {
     "test": "node --test unit.test.mjs protocol.test.mjs integration.test.mjs login.test.mjs selfcheck.test.mjs",
     "test:e2e": "node --test browser-login.e2e.test.mjs",
-    "check": "node scripts/check.mjs"
+    "check": "node scripts/check.mjs",
+    "verify-release": "node scripts/verify-release.mjs"
   },
   "magpie": {
     "name": "Perch AI",
@@ -49,6 +51,6 @@
         "website": "https://chat.perchai.app"
       }
     },
-    "maxConcurrency": 4
+    "maxConcurrency": 1
   }
 }

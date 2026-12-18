@@ -10,6 +10,7 @@
 //   A17 工具 index 修正                          A21 options.fetch 注入点
 // 另加：动态模型目录、额度缓存/单飞、卡片动作、同包只读工具、可选本地浏览器自动续登。
 
+import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 
 import { createCatalog } from "./catalog.mjs"
@@ -27,10 +28,13 @@ import {
   ACCOUNT_PATH, DEFAULT_BASE, MODEL_CALL_PATH, PROVIDER, SDK,
   dynamicModels, resolveModel, staticModels,
 } from "./models.mjs"
-import { completionFromJson, createTranslator, isTerminalEvent, readSse } from "./protocol.mjs"
+import {
+  completionFromJson, createTranslator, isTerminalEvent, looksLikeSseText, readSse, reasoningTextOf,
+} from "./protocol.mjs"
 
 const DEFAULT_IDLE_MS = 90_000
 const MAX_TOOL_RESULT = 8 * 1024
+const SUCCESS_BODY_LIMIT = 32 * 1024 * 1024
 const ACCOUNT_OK_TTL = 60_000
 const ACCOUNT_FAIL_TTL = 5_000
 
@@ -63,7 +67,7 @@ export function specFromBusiness({ message, code, modelId = "" }) {
 // ═══ 上游请求体 ═══════════════════════════════════════════════════
 
 export function upstreamBody(body, options = {}) {
-  const resolved = resolveModel(body?.model)
+  const resolved = resolveModel(body?.model, baseUrlOf(options))
   const messages = Array.isArray(body?.messages) ? body.messages : []
   if (!messages.length) {
     const e = new Error("messages 不能为空（Perch AI 需要至少一条消息）")
@@ -126,6 +130,9 @@ export function completionToSse(completion, model) {
   })}\n\n`)
   push({ role: "assistant" })
   if (message.content) push({ content: message.content })
+  if (typeof message.reasoning_content === "string" && message.reasoning_content) {
+    push({ reasoning_content: message.reasoning_content })
+  }
   if (Array.isArray(message.tool_calls)) {
     message.tool_calls.forEach((tc, i) => push({ tool_calls: [{ index: i, ...tc }] }))
   }
@@ -153,7 +160,7 @@ const EMPTY_ANSWER = {
  */
 export async function callModel({ body, auth, options = {}, streaming, fetchImpl }) {
   const base = baseUrlOf(options)
-  const model = resolveModel(body?.model).optionId
+  const model = resolveModel(body?.model, base).optionId
   const idleMs = Number.isFinite(options.idleMs) && options.idleMs > 0 ? options.idleMs : DEFAULT_IDLE_MS
   const doFetch = resolveFetch(fetchImpl)
 
@@ -184,7 +191,7 @@ export async function callModel({ body, auth, options = {}, streaming, fetchImpl
   }
 
   if (!res.ok) {
-    const raw = await readBounded(res, { idleMs: 15_000 })
+    const raw = await readBounded(res, { idleMs: 15_000 }).catch(() => "")
     // 只有 403/402 才值得读一次账号快照（套餐/额度态）；5xx 网络抖动时不多打一次站点
     const hint = res.status === 403 || res.status === 402
       ? await tierHintOf({ auth, options, fetchImpl })
@@ -199,11 +206,21 @@ export async function callModel({ body, auth, options = {}, streaming, fetchImpl
   }
 
   const contentType = String(res.headers.get("content-type") ?? "").toLowerCase()
-  const isSse = contentType.includes("text/event-stream")
+  const headerSaysSse = contentType.includes("text/event-stream")
 
-  // ── 上游回 JSON（含 200 业务错误信封）：按正文形状分路，绝不按请求标志
-  if (!isSse) {
-    const raw = await readBounded(res, { idleMs })
+  // ── content-type 不可信：先读一次成功正文，按首行再判 SSE（AG3）
+  if (!headerSaysSse) {
+    let raw
+    try {
+      raw = await readBounded(res, { idleMs, limit: SUCCESS_BODY_LIMIT })
+    } catch (err) {
+      return errorResponse(localErrorClassification(err))
+    }
+    if (looksLikeSseText(raw)) {
+      const replay = new Response(raw, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } })
+      return handleSse({ res: replay, streaming, model, ac, idleMs })
+    }
+    // 上游回 JSON（含 200 业务错误信封）：按正文形状分路，绝不按请求标志
     let json = null
     try { json = raw ? JSON.parse(raw) : null } catch { json = null }
     const { errorEnvelope, completion } = completionFromJson(json, model)
@@ -217,13 +234,19 @@ export async function callModel({ body, auth, options = {}, streaming, fetchImpl
       })
     }
     const msg = completion.choices?.[0]?.message ?? {}
-    if (!msg.content && !(Array.isArray(msg.tool_calls) && msg.tool_calls.length)) {
+    const reasoning = reasoningTextOf(msg)
+    if (!msg.content && !reasoning && !(Array.isArray(msg.tool_calls) && msg.tool_calls.length)) {
       return errorResponse(EMPTY_ANSWER)
     }
     if (!streaming) return jsonResponse(completion)
     return new Response(completionToSse(completion, model), { status: 200, headers: sseHeaders() })
   }
 
+  return handleSse({ res, streaming, model, ac, idleMs })
+}
+
+/** SSE 出口：先握手判错误/空答案，再把同一迭代器交给响应流 */
+async function handleSse({ res, streaming, model, ac, idleMs }) {
   // ── 非流式请求：把 SSE 折叠成一个 chat.completion
   if (!streaming) {
     const tr = createTranslator({ streaming: false, model })
@@ -343,12 +366,13 @@ const asNum = (...vals) => {
 /** 0–100 百分比；两侧都有限才给（A1）。给不出就返回 undefined —— 绝不填 0 */
 export function percentOf(amount, cap) {
   if (!Number.isFinite(amount) || !Number.isFinite(cap) || cap <= 0) return undefined
-  return Math.max(0, Math.round((amount / cap) * 10000) / 100)
+  return Math.max(0, Math.min(100, Math.round((amount / cap) * 10000) / 100))
 }
 
 function resetOf(...vals) {
   for (const v of vals) {
-    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v
+    // 秒级 epoch（<1e11）转毫秒，避免宿主把秒当毫秒落到 1970 年
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v < 1e11 ? v * 1000 : v
     if (typeof v === "string" && v.trim()) {
       const t = Date.parse(v)
       if (Number.isFinite(t)) return v
@@ -376,22 +400,55 @@ export function buildUsage(account, options = {}) {
   for (const [key, label] of [["roostRolling", "Roost"], ["manualRolling", "Manual"]]) {
     const r = meter?.[key]
     if (!r || typeof r !== "object" || r.enabled === false) continue
-    const spans = [
-      ["5h", 18000, ["window5hUsd", "window_5h_usd"], ["window5hCapUsd", "window_5h_cap_usd"], ["window5hNextFreedAt", "window_5h_next_freed_at"]],
-      ["7d", 604800, ["window7dUsd", "window_7d_usd"], ["window7dCapUsd", "window_7d_cap_usd"], ["window7dNextFreedAt", "window_7d_next_freed_at"]],
+    // 厂商可能报美元（*Usd）或积分（*Pt），也可能直接给百分比（usedPct）。
+    // 三种来源都要支持，单位跟字段走，绝不填 0。
+    const variants = [
+      {
+        unit: "USD",
+        amount: { "5h": ["window5hUsd", "window_5h_usd"], "7d": ["window7dUsd", "window_7d_usd"] },
+        cap: { "5h": ["window5hCapUsd", "window_5h_cap_usd"], "7d": ["window7dCapUsd", "window_7d_cap_usd"] },
+        used: { "5h": ["window5hUsedPct", "window_5h_used_pct", "window5hUsagePercent", "window_5h_usage_percent"], "7d": ["window7dUsedPct", "window_7d_used_pct", "window7dUsagePercent", "window_7d_usage_percent"] },
+      },
+      {
+        unit: "PT",
+        amount: { "5h": ["window5hPt", "window_5h_pt"], "7d": ["window7dPt", "window_7d_pt"] },
+        cap: { "5h": ["window5hCapPt", "window_5h_cap_pt"], "7d": ["window7dCapPt", "window_7d_cap_pt"] },
+        used: { "5h": ["window5hUsedPctPt", "window_5h_used_pct_pt", "window5hPercentPt", "window_5h_percent_pt"], "7d": ["window7dUsedPctPt", "window_7d_used_pct_pt", "window7dPercentPt", "window_7d_percent_pt"] },
+      },
     ]
-    for (const [tag, span, amountKeys, capKeys, resetKeys] of spans) {
-      const amount = asNum(...amountKeys.map((k) => r[k]))
-      const cap = asNum(...capKeys.map((k) => r[k]))
-      if (!Number.isFinite(amount) && !Number.isFinite(cap)) continue
-      const used = percentOf(amount, cap)
+    for (const tag of ["5h", "7d"]) {
+      const span = tag === "5h" ? 18000 : 604800
+      const resetKeys = tag === "5h"
+        ? ["window5hNextFreedAt", "window_5h_next_freed_at"]
+        : ["window7dNextFreedAt", "window_7d_next_freed_at"]
+      const chosen = variants.find((v) => {
+        const amount = asNum(...v.amount[tag].map((k) => r[k]))
+        const cap = asNum(...v.cap[tag].map((k) => r[k]))
+        const used = asNum(...v.used[tag].map((k) => r[k]))
+        // 按完整度择优：直接百分比 > amount+cap 成对 > 单边；避免残留 USD cap 盖掉真实 PT 用量
+        if (Number.isFinite(used)) return true
+        return Number.isFinite(amount) && Number.isFinite(cap)
+      })
+      const partial = !chosen ? variants.find((v) => {
+        const amount = asNum(...v.amount[tag].map((k) => r[k]))
+        const cap = asNum(...v.cap[tag].map((k) => r[k]))
+        return Number.isFinite(amount) || Number.isFinite(cap)
+      }) : null
+      const active = chosen ?? partial
+      if (!active) continue
+      const amount = asNum(...active.amount[tag].map((k) => r[k]))
+      const cap = asNum(...active.cap[tag].map((k) => r[k]))
+      const directPct = asNum(...active.used[tag].map((k) => r[k]))
+      const used = directPct !== undefined
+        ? Math.max(0, Math.min(100, Math.round(directPct * 100) / 100))
+        : percentOf(amount, cap)
       const reset = resetOf(...resetKeys.map((k) => r[k]))
       windows.push({
         name: `${label} · ${tag}`,
         ...(used !== undefined ? { used } : { display: "额度未知" }),
         ...(Number.isFinite(amount) ? { amount } : {}),
         ...(Number.isFinite(cap) ? { limit: cap } : {}),
-        unit: "USD",
+        unit: active.unit,
         span,
         ...(reset !== undefined ? { resetsAt: reset } : {}),
         ...(used === undefined ? { aside: true } : {}),
@@ -400,19 +457,21 @@ export function buildUsage(account, options = {}) {
   }
 
   const manualUsed = asNum(meter.monthlyManualPt, meter.monthly_manual_pt)
-  if (Number.isFinite(manualUsed)) {
+  const manualPct = asNum(meter.monthlyManualUsedPct, meter.monthly_manual_used_pct)
+  if (Number.isFinite(manualUsed) || Number.isFinite(manualPct)) {
     const cap = asNum(
       meter.monthlyManualCapPt, meter.monthly_manual_cap_pt, meter.manualMonthlyCapPt,
-      asNum(meter.manualMonthlyCapUsd, meter.manual_monthly_cap_usd) !== undefined
-        ? asNum(meter.manualMonthlyCapUsd, meter.manual_monthly_cap_usd) * 1000
-        : undefined,
       options?.manualMonthlyPt,
     )
-    const used = percentOf(manualUsed, cap)
+    const directPct = manualPct
+    const hasAmount = Number.isFinite(manualUsed)
+    const used = directPct !== undefined
+      ? Math.max(0, Math.min(100, Math.round(directPct * 100) / 100))
+      : percentOf(manualUsed, cap)
     windows.push({
       name: "Manual · month",
-      ...(used !== undefined ? { used } : { display: `${Math.round(manualUsed)} PT（上限未知）` }),
-      amount: Math.max(0, Math.round(manualUsed)),
+      ...(used !== undefined ? { used } : { display: hasAmount ? `${Math.round(manualUsed)} PT（上限未知）` : "额度未知" }),
+      ...(hasAmount ? { amount: Math.max(0, Math.round(manualUsed)) } : {}),
       ...(Number.isFinite(cap) && cap > 0 ? { limit: Math.round(cap) } : {}),
       unit: "PT",
       span: 2592000,
@@ -430,6 +489,8 @@ export function buildUsage(account, options = {}) {
   return out
 }
 
+// 账号缓存按实例隔离（不同注入 fetch / extraHeaders 不互相命中）；
+// 实例内多 hook 共享，resetUsageCache() 清理当前实例（skill V5/V6）。
 const accountCache = new Map()
 const accountInflight = new Map()
 
@@ -454,9 +515,10 @@ async function tierHintOf({ auth, options, fetchImpl }) {
 }
 
 function accountKeyOf(auth, options) {
-  const raw = `${baseUrlOf(options)}|${String(auth?.key ?? auth?.access ?? "")}`
-  // 缓存键：长度+首尾片段，避免把完整凭据留在内存表里可读
-  return `${raw.length}:${raw.slice(0, 10)}:${raw.slice(-10)}`
+  const mode = auth?.metadata?.authMode === "cookie" ? "cookie" : "bearer"
+  const raw = `${baseUrlOf(options)}|${mode}|${String(auth?.key ?? auth?.access ?? "")}`
+  // 缓存键用哈希：两个同长度、首尾相似的凭据不会串号
+  return createHash("sha256").update(raw).digest("hex")
 }
 
 export function accountOf({ auth, options = {}, fetchImpl, force = false }) {
@@ -478,7 +540,7 @@ export function accountOf({ auth, options = {}, fetchImpl, force = false }) {
     return value
   })()
   accountInflight.set(key, job)
-  return job.finally(() => { accountInflight.delete(key) })
+  return job.finally(() => { if (accountInflight.get(key) === job) accountInflight.delete(key) })
 }
 
 export function resetUsageCache() {
@@ -563,48 +625,61 @@ export const PerchAIAuthPlugin = async (input = {}, options = {}) => {
     methods: [...loginMethods(input, options)],
     maxConcurrency: Number.isFinite(options?.maxConcurrency)
       ? Math.max(1, Math.min(1000, Math.round(options.maxConcurrency)))
-      : 4,
+      : 1,
 
     async loader(getAuth) {
       const cred = await getAuth()
+      const baseUrl = baseUrlOf(options)
+
+      const handleRequest = async (requestInput, init = {}) => {
+        const url = typeof requestInput === "string" ? requestInput : String(requestInput?.url ?? "")
+        const path = (() => { try { return new URL(url).pathname } catch { return "" } })()
+        const method = String(init?.method ?? (requestInput?.method ?? "POST")).toUpperCase()
+
+        // 宿主偶尔会问目录：给静态+动态合并结果，别 400
+        if (method === "GET" && /\/models\/?$/.test(path)) {
+          const base = dynamicModels({ baseUrl })
+          let live = null
+          try { live = await catalog.load(cred) } catch { live = null }
+          return jsonResponse({ object: "list", data: Object.entries(catalog.merge(base, live?.models, { baseUrl })).map(([id, m]) => ({
+            id,
+            object: "model",
+            created: 0,
+            owned_by: PROVIDER,
+            name: m?.name ?? id,
+            api: m?.api ?? { id },
+          })) })
+        }
+        if (!/\/chat\/completions\/?$/.test(path)) {
+          return upstreamError(404, `Perch AI 插件只实现了 /chat/completions（收到 ${method} ${path || url}）`)
+        }
+
+        let body
+        if (typeof init?.body === "string" && init.body) {
+          try { body = JSON.parse(init.body) } catch { return upstreamError(400, "请求体不是合法 JSON") }
+        } else if (init?.body && (init.body instanceof Uint8Array || ArrayBuffer.isView(init.body))) {
+          try { body = JSON.parse(new TextDecoder().decode(init.body)) } catch { return upstreamError(400, "请求体不是合法 JSON") }
+        } else {
+          return upstreamError(400, "请求体为空")
+        }
+
+        // OpenAI 语义：stream 缺省是 false，不能按「非 false 即 true」处理
+        const streaming = body?.stream === true || body?.stream === "true" || body?.stream === 1
+        if (init?.signal) body.signal = init.signal
+        return callModel({ body, auth: cred, options, streaming, fetchImpl })
+      }
+
       return {
-        baseURL: `${baseUrlOf(options)}/v1`,
+        baseURL: `${baseUrl}/v1`,
         headers: authHeaders(cred, options),
         async fetch(requestInput, init = {}) {
-          const url = typeof requestInput === "string" ? requestInput : String(requestInput?.url ?? "")
-          const path = (() => { try { return new URL(url).pathname } catch { return "" } })()
-          const method = String(init?.method ?? (requestInput?.method ?? "POST")).toUpperCase()
-
-          // 宿主偶尔会问目录：给静态+动态合并结果，别 400
-          if (method === "GET" && /\/models\/?$/.test(path)) {
-            const base = dynamicModels()
-            let live = null
-            try { live = await catalog.load(cred) } catch { live = null }
-            return jsonResponse({ object: "list", data: Object.entries(catalog.merge(base, live?.models)).map(([id, m]) => ({
-              id,
-              object: "model",
-              created: 0,
-              owned_by: PROVIDER,
-              name: m?.name ?? id,
-              api: m?.api ?? { id },
-            })) })
+          // AU1/AU2：上游 RST、读取 body 异常都是 promise 拒绝，不是 Response；
+          // 最外层必须兜住，否则冒到宿主会让 Bun 的 plugin host 直接退出。
+          try {
+            return await handleRequest(requestInput, init)
+          } catch (err) {
+            return errorResponse(localErrorClassification(err))
           }
-          if (!/\/chat\/completions\/?$/.test(path)) {
-            return upstreamError(404, `Perch AI 插件只实现了 /chat/completions（收到 ${method} ${path || url}）`)
-          }
-
-          let body
-          if (typeof init?.body === "string" && init.body) {
-            try { body = JSON.parse(init.body) } catch { return upstreamError(400, "请求体不是合法 JSON") }
-          } else if (init?.body && (init.body instanceof Uint8Array || ArrayBuffer.isView(init.body))) {
-            try { body = JSON.parse(new TextDecoder().decode(init.body)) } catch { return upstreamError(400, "请求体不是合法 JSON") }
-          } else {
-            return upstreamError(400, "请求体为空")
-          }
-
-          const streaming = body?.stream !== false
-          if (init?.signal) body.signal = init.signal
-          return callModel({ body, auth: cred, options, streaming, fetchImpl })
         },
       }
     },
@@ -701,12 +776,12 @@ export const PerchAIAuthPlugin = async (input = {}, options = {}) => {
     provider: {
       id: PROVIDER,
       async models(provider, { auth: cred } = {}) {
-        const base = dynamicModels()
+        const base = dynamicModels({ baseUrl: baseUrlOf(options) })
         const configModels = provider?.models && typeof provider.models === "object" ? provider.models : {}
         if (!cred?.key && !cred?.access) return { ...configModels, ...base }
         try {
           const live = await catalog.load(cred)
-          const merged = catalog.merge(base, live?.models)
+          const merged = catalog.merge(base, live?.models, { baseUrl: baseUrlOf(options) })
           const out = { ...configModels, ...merged }
           if (live?.fellBack) out[Symbol.for("magpie.fellBack")] = true
           return out
@@ -759,12 +834,12 @@ export const PerchAIAuthPlugin = async (input = {}, options = {}) => {
           const records = readAuthRecords(ctx.directory)
           const rec = pickRecord(records, toolArgs.account)
           const cred = rec ? recordAuth(rec) : null
-          const base = dynamicModels()
+          const base = dynamicModels({ baseUrl: baseUrlOf(options) })
           let live = null
           if (toolArgs.live !== false && cred) {
             try { live = await catalog.load(cred) } catch { live = null }
           }
-          const merged = catalog.merge(base, live?.models)
+          const merged = catalog.merge(base, live?.models, { baseUrl: baseUrlOf(options) })
           const list = Object.entries(merged)
             .map(([key, m]) => ({
               key,
