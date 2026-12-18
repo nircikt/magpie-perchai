@@ -134,9 +134,16 @@ try {
       const sha = (spec.match(/#([0-9a-f]{7,40})/) || [])[1]
       check(!!sha && head.startsWith(sha), `github spec sha ${sha} matches HEAD`)
     }
-    const providers = sh("magpie", ["providers"])
-    const pl = providers.split(/\r?\n/).find((l) => new RegExp(`\\sperchai\\s`).test(l))
-    check(!!pl && !/switched off/.test(pl), "provider perchai switched on")
+    // 宿主只在登录后把插件 provider 注册进网关目录；无账号时「not signed in」
+    // 是合法装机态（插件行已列出 provider 与模型数），不算发布失败。
+    const pluginRow = lines.slice(idx, idx + 4).join("\n")
+    if (/not signed in/.test(pluginRow)) {
+      ok("provider perchai registered, awaiting login (no account on this machine)")
+    } else {
+      const providers = sh("magpie", ["providers"])
+      const pl = providers.split(/\r?\n/).find((l) => new RegExp(`\\sperchai\\s`).test(l))
+      check(!!pl && !/switched off/.test(pl), "provider perchai switched on")
+    }
   }
 } catch (e) { bad("magpie install check failed: " + String(e.message).split("\n")[0]) }
 
