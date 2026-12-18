@@ -83,14 +83,16 @@ export async function* readSse(res, { idleMs = DEFAULT_IDLE_MS, signal = null } 
   const readOnce = async () => {
     if (!idle) return reader.read()
     let settled = false
+    let timer = null
     const timeout = new Promise((resolve) => {
-      const t = setTimeout(() => {
+      // 看门狗计时器不能 unref：Node 22 下事件循环空转会让等待中的测试被判死
+      // （skill V17）；raced 结束后必须 clearTimeout，防泄漏。
+      timer = setTimeout(() => {
         if (settled) return
         settled = true
         void reader.cancel().catch?.(() => {}) // 先取消上游，再让调用方看到超时
         resolve({ __idle: true })
       }, idleMs)
-      t.unref?.()
     })
     try {
       const raced = await Promise.race([reader.read().then((v) => { settled = true; return { v } }), timeout])
@@ -102,6 +104,7 @@ export async function* readSse(res, { idleMs = DEFAULT_IDLE_MS, signal = null } 
       return raced.v
     } finally {
       settled = true
+      if (timer) clearTimeout(timer)
     }
   }
 
